@@ -251,7 +251,7 @@ export async function runPineStatic(opts: {
     const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints } = opts;
     ensurePineTablePatch();
     ensurePineMarkerPatch();
-    const klines = toKlines(bars, market.timeframe, market.symbolInfo, marketSession(market));
+    const klines = toKlines(bars, market.timeframe, market.symbolInfo, Date.now(), marketSession(market));
     // The virtual provider: serve the chart's own series in-memory (the bars Vela
     // owns), but route any OTHER (symbol, timeframe) — i.e. request.security HTF/LTF/
     // cross-symbol — back to Vela's cache-backed gateway. PineTS reuses this same
@@ -260,7 +260,7 @@ export async function runPineStatic(opts: {
     // present only when the host supplied a source.
     const source = {
         getMarketData: (sym?: string, tf?: string, limit?: number, sDate?: number, eDate?: number) =>
-            isChartSeries(sym, tf, market) ? Promise.resolve(klines) : secondaryKlines(fetchSeries, sym, tf, limit, sDate, eDate, syminfoForSymbol(market, sym)),
+            isChartSeries(sym, tf, market) ? Promise.resolve(klines) : secondaryKlines(fetchSeries, sym, tf, limit, sDate, eDate, syminfoForSymbol(market, sym), marketSession(market)),
         getSymbolInfo: async (sym?: string) => syminfoForSymbol(market, sym),
         ...footprintSurface(footprints, () => market.symbol, () => market.timeframe, () => seriesEnd(klines, market.timeframe)),
     };
@@ -329,7 +329,7 @@ function sessionSpan(s: unknown): { start: number; end: number } | null {
     return { start: Number(m[1]) * 60 + Number(m[2]), end: Number(m[3]) * 60 + Number(m[4]) };
 }
 
-const inSpan = (m: number, s: { start: number; end: number }): boolean => (s.start <= s.end ? m >= s.start && m < s.end : m >= s.start || m < s.end);
+const inSpan = (m: number, s: { start: number; end: number }): boolean => (s.start < s.end ? m >= s.start && m < s.end : s.start === s.end ? true : m >= s.start || m < s.end);
 
 /** Timezone offset per (tz, hour) via Intl, cached — one Intl call per distinct hour of
  *  data keeps a 10k-bar series in the sub-millisecond range. */
@@ -386,12 +386,17 @@ function sessionCloser(bars: OHLCV[], tf: string | undefined, syminfo: unknown, 
     const tz = typeof si?.timezone === 'string' ? si.timezone : null;
     if (tfMin == null || regular == null || tz == null || bars.length === 0) return null;
     const extended = sessionSpan(si?.session_extended);
+    const allHours = sessionSpan(si?.session_all);
     let active = regular;
     if (session === 'regular') {
         // The request names the session: regular is authoritative, no bar sniffing.
     } else if (session === 'extended') {
         // The request names the session: extended is authoritative (when declared).
         if (extended) active = extended;
+    } else if (session === 'all') {
+        // All-hours trading session (Vela 0.11.1+): prefer session_all, else extended.
+        if (allHours) active = allHours;
+        else if (extended) active = extended;
     } else if (extended) {
         // No (or unrecognised) request session: infer from the bars themselves.
         for (const b of bars) {
@@ -410,22 +415,48 @@ function sessionCloser(bars: OHLCV[], tf: string | undefined, syminfo: unknown, 
     };
 }
 
-/** The trading session the request names (`market.session`: 'regular' | 'extended');
+/** The trading session the request names (`market.session`: 'regular' | 'extended' | 'all');
  *  undefined when absent (older hosts, sessionless charts) — callers then fall back
  *  to the syminfo/bars inference. */
-function marketSession(market: ExecutionMarket): 'regular' | 'extended' | undefined {
+function marketSession(market: ExecutionMarket): 'regular' | 'extended' | 'all' | undefined {
     const s = (market as { session?: unknown }).session;
-    return s === 'regular' || s === 'extended' ? s : undefined;
+    return s === 'regular' || s === 'extended' || s === 'all' ? s : undefined;
 }
 
-/** OHLCV → PineTS kline shape (openTime-keyed). With a chart timeframe and a
- *  session-market syminfo, each kline carries its session {@link sessionCloser | closeTime}
- *  — continuous markets (and W/M) emit none and the engine's `open + tf` net applies. */
-export function toKlines(bars: OHLCV[], tf?: string, syminfo?: unknown, session?: unknown): Array<Record<string, number>> {
-    const closer = sessionCloser(bars, tf, syminfo, session);
-    return bars.map((b) => {
+/** Tick-count timeframe (`1T`, `100T`, bare `T`): no fixed duration, so closed bars end
+ *  at the next bar's open rather than `open + tf` (which PineTS would default to 1 day,
+ *  leaving every bar unconfirmed). Matches Vela's grammar locally so this addon keeps its
+ *  wide `@luxalgo/vela` peer range. */
+function isTickTimeframe(tf: string | undefined): boolean {
+    if (tf == null) return false;
+    const m = /^(\d*)\s*[tT]$/.exec(tf.trim());
+    if (!m) return false;
+    return m[1] === '' || parseInt(m[1]!, 10) >= 1;
+}
+
+/** OHLCV → PineTS kline shape (openTime-keyed).
+ *  - On a tick timeframe (`1T`, `10T`, …), every bar before the newest is already closed
+ *    and closes at the next bar's open (capped at `now` when supplied so clock skew or a
+ *    same-millisecond burst never misses `barstate.isconfirmed`). The newest bar emits no
+ *    `closeTime` (it is still forming until another bar opens).
+ *  - On a fixed timeframe with a session-market syminfo, each kline carries its session
+ *    {@link sessionCloser | closeTime}; continuous markets (and W/M) emit none and the
+ *    engine's `open + tf` net applies.
+ *  - Accepts either `(bars, tf, syminfo, now, session)` or the legacy 4-arg `(bars, tf, syminfo, session)` form. */
+export function toKlines(bars: OHLCV[], tf?: string, syminfo?: unknown, nowOrSession?: number | string, session?: unknown): Array<Record<string, number>> {
+    const now = typeof nowOrSession === 'number' ? nowOrSession : undefined;
+    const resolvedSession = typeof nowOrSession === 'string' ? nowOrSession : session;
+    const tick = isTickTimeframe(tf);
+    const closer = tick ? null : sessionCloser(bars, tf, syminfo, resolvedSession);
+    return bars.map((b, i) => {
         const k: Record<string, number> = { openTime: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume ?? 0 };
-        const ct = closer?.(b.time);
+        let ct: number | null | undefined;
+        if (tick) {
+            const next = bars[i + 1];
+            if (next) ct = now != null ? Math.min(next.time, now) : next.time;
+        } else {
+            ct = closer?.(b.time);
+        }
         if (ct != null) k.closeTime = ct;
         return k;
     });
@@ -477,7 +508,7 @@ export async function secondaryKlines(
 ): Promise<Array<Record<string, number>>> {
     if (!fetchSeries || !sym || !tf) return [];
     const bars = await fetchSeries(sym, tf, { from: sDate, to: eDate, limit });
-    return toKlines(bars, tf, syminfo, session);
+    return toKlines(bars, tf, syminfo, Date.now(), session);
 }
 
 /** The streaming provider a live PineTS session polls (see {@link makeLiveProvider}). */
@@ -516,7 +547,7 @@ export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => Execut
             if (!isChartSeries(ticker, tf, market)) {
                 return secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker), marketSession(market));
             }
-            const klines = toKlines(getBars(), market.timeframe, market.symbolInfo, marketSession(market));
+            const klines = toKlines(getBars(), market.timeframe, market.symbolInfo, Date.now(), marketSession(market));
             // Initial load (no sDate): full history.
             if (sDate == null) return klines;
             // Streaming update: only the forming candle + any newer bars.
