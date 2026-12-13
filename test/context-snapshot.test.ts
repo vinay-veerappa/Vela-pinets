@@ -1,7 +1,7 @@
 // The neutral engine-context snapshot (src/pinets/contextSnapshot.ts):
 // serializable extraction, source-named variables, the neutral strategy translation,
 // live-reference stripping, and the select filter.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { snapshotFromCtx } from '../src/pinets/contextSnapshot';
 
 /** A PineTS series variable: one entry per bar, the last one being the current value. */
@@ -143,5 +143,28 @@ describe('snapshotFromCtx', () => {
         const s = snapshotFromCtx({ fullContext: strategyCtx }, 'streaming');
         expect(s.barIndex).toBe(41);
         expect(s.strategy?.equity).toBe(10_500);
+    });
+
+    it('skips structuredClone for primitive plot values and clones object plot values', () => {
+        const spy = vi.spyOn(globalThis, 'structuredClone');
+        try {
+            const objVal = { nested: [1, 2] };
+            const plotCtx = {
+                idx: 2,
+                indicator: { title: 'P', overlay: true },
+                plots: {
+                    num: { title: 'N', options: {}, data: [{ time: 1, value: 10 }, { time: 2, value: null }, { time: 3, value: undefined }] },
+                    obj: { title: 'O', options: {}, data: [{ time: 1, value: objVal }] },
+                },
+            };
+            const snap = snapshotFromCtx(plotCtx, 'idle', ['plots']);
+            expect(spy).toHaveBeenCalledTimes(1);
+            expect(spy).toHaveBeenCalledWith(objVal);
+            expect(snap.plots.num).toEqual([{ time: 1, value: 10 }, { time: 2, value: null }, { time: 3, value: null }]);
+            expect(snap.plots.obj).toEqual([{ time: 1, value: { nested: [1, 2] } }]);
+            expect(snap.plots.obj![0]!.value).not.toBe(objVal);
+        } finally {
+            spy.mockRestore();
+        }
     });
 });

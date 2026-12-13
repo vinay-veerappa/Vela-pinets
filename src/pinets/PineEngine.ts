@@ -108,8 +108,13 @@ export class PineEngine implements ScriptingEngine {
             let started = false;
 
             const start = (): void => {
-                started = true;
                 stream?.stop();
+                stream = null;
+                if (stopped || getBars().length === 0) {
+                    started = false;
+                    return;
+                }
+                started = true;
                 watch?.runStarted(true);
                 stream = openLiveStream({
                     token,
@@ -126,10 +131,14 @@ export class PineEngine implements ScriptingEngine {
                         if (!stopped) handlers.onModel(m);
                         watch?.runEnded(); // the stream's first run is in; later models find no run to end
                     },
-                    onAlert: (a) => handlers.onAlert?.(a),
-                    onWarning: (w) => handlers.onWarning?.(w),
+                    onAlert: (a) => {
+                        if (!stopped) handlers.onAlert?.(a);
+                    },
+                    onWarning: (w) => {
+                        if (!stopped) handlers.onWarning?.(w);
+                    },
                     onError: (e) => {
-                        handlers.onError?.(e);
+                        if (!stopped) handlers.onError?.(e);
                         watch?.runEnded();
                     },
                 });
@@ -141,7 +150,8 @@ export class PineEngine implements ScriptingEngine {
             // Policy A: during a history backfill the stream must not start — its history
             // length is FROZEN at start() (ticks only re-feed the tail), so a stream begun
             // over a partial history would never see the rest. `'complete'` starts it.
-            if (req.historyState !== 'backfill') start();
+            // Also defer if bars are currently empty (start once bars arrive).
+            if (req.historyState !== 'backfill' && getBars().length > 0) start();
 
             return {
                 getContext: (select) => {
@@ -170,7 +180,11 @@ export class PineEngine implements ScriptingEngine {
                         start();
                         return;
                     }
-                    if (started) stream?.markDirty();
+                    if (!started) {
+                        if (getBars().length > 0) start();
+                        return;
+                    }
+                    stream?.markDirty();
                 },
             };
         }
@@ -182,7 +196,8 @@ export class PineEngine implements ScriptingEngine {
         let deferred = req.historyState === 'backfill';
         let lastCtx: unknown = null;
         let running = false;
-        const runOnce = async (): Promise<void> => {
+        let chain: Promise<void> = Promise.resolve();
+        const executeRun = async (): Promise<void> => {
             if (stopped) return;
             running = true;
             watch?.runStarted();
@@ -210,21 +225,44 @@ export class PineEngine implements ScriptingEngine {
                 if (outcome.model) handlers.onModel(outcome.model);
                 handlers.onDone?.();
             } catch (err) {
-                handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+                if (!stopped) handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
             } finally {
+                running = false;
                 watch?.runEnded();
             }
         };
-        rerun = (): void => {
-            if (!stopped && !deferred) void runOnce();
+        let scheduled = false;
+        let pending = false;
+        const runOnce = (): void => {
+            if (stopped) return;
+            if (scheduled) {
+                pending = true;
+                return;
+            }
+            scheduled = true;
+            chain = chain.then(async () => {
+                try {
+                    do {
+                        pending = false;
+                        await executeRun();
+                    } while (pending && !stopped);
+                } finally {
+                    scheduled = false;
+                }
+            });
         };
-        if (!deferred) void runOnce();
+        rerun = (): void => {
+            if (!stopped && !deferred) runOnce();
+        };
+        if (!deferred) runOnce();
 
         return {
             getContext: (select) =>
                 Promise.resolve(lastCtx === null ? null : snapshotFromCtx(lastCtx, running ? 'computing' : 'idle', select)),
             stop: () => {
                 stopped = true;
+                pending = false;
+                lastCtx = null;
                 watch?.stop();
             },
             update: (next, nextProps) => {

@@ -208,4 +208,118 @@ describe('two-stage progressive tail execution (worker)', () => {
         const models = w.messages.filter((m) => m.kind === 'model');
         expect(models).toHaveLength(1);
     });
+
+    it('static session skips Stage 1 progressive tail on subsequent pan/tick once a full run completed', async () => {
+        const w = spawnRealWorker();
+        w.send({ kind: 'prepare', reqId: 1, source: SIMPLE_SMA, instanceId: 'prog-once' });
+        await w.waitFor((ms) => ms.some((m) => m.kind === 'prepared'));
+        const prep = w.messages.find((m) => m.kind === 'prepared');
+        if (!prep || prep.kind !== 'prepared' || !prep.prepared) throw new Error('prepare failed');
+
+        const bars = makeBars(120);
+        w.messages.length = 0;
+        w.send({
+            kind: 'execute',
+            sessionId: 4,
+            mode: 'static',
+            prepared: prep.prepared,
+            market: { symbol: 'NQ1!', timeframe: '1', symbolInfo: { ticker: 'NQ1!', name: 'NQ1!' } },
+            bars,
+            inputs: {},
+            props: {},
+            progressiveTailBars: 30,
+        });
+
+        await w.waitFor((ms) => ms.some((m) => m.kind === 'done'));
+        expect(w.messages.filter((m) => m.kind === 'model')).toHaveLength(2);
+
+        // Subsequent setVisibleRange / notifyBars must run ONLY once (full history, no Stage 1 tail preview).
+        w.messages.length = 0;
+        w.send({ kind: 'setVisibleRange', sessionId: 4, range: { left: bars[10]!.time, right: bars[110]!.time } });
+        await w.waitFor((ms) => ms.some((m) => m.kind === 'done'));
+        const panModels = w.messages.filter((m): m is { kind: 'model'; sessionId: number; model: IndicatorModel } => m.kind === 'model').map((m) => m.model);
+        expect(panModels).toHaveLength(1);
+        expect(seriesPointCount(panModels[0]!)).toBe(120);
+
+        w.messages.length = 0;
+        w.send({ kind: 'notifyBars', sessionId: 4, bars });
+        await w.waitFor((ms) => ms.some((m) => m.kind === 'done'));
+        const tickModels = w.messages.filter((m): m is { kind: 'model'; sessionId: number; model: IndicatorModel } => m.kind === 'model').map((m) => m.model);
+        expect(tickModels).toHaveLength(1);
+        expect(seriesPointCount(tickModels[0]!)).toBe(120);
+
+        w.send({ kind: 'stop', sessionId: 4 });
+    });
+
+    it('static session discards stale gen results when update arrives mid-fetchSeries, and clears lastCtx on stop', async () => {
+        const SEC_SOURCE = `//@version=6
+indicator("Sec Gen Probe", overlay=true)
+mult = input.int(1, "Mult")
+s = request.security("ES1!", "5", close)
+plot(s * mult, "val")
+`;
+        const w = spawnRealWorker();
+        w.send({ kind: 'prepare', reqId: 1, source: SEC_SOURCE, instanceId: 'gen-race' });
+        await w.waitFor((ms) => ms.some((m) => m.kind === 'prepared'));
+        const prep = w.messages.find((m) => m.kind === 'prepared');
+        if (!prep || prep.kind !== 'prepared' || !prep.prepared) throw new Error('prepare failed');
+
+        const bars = makeBars(10);
+        const secBars: OHLCV[] = bars.map((b) => ({ ...b, open: 100, high: 100, low: 100, close: 100 }));
+        w.messages.length = 0;
+
+        w.send({
+            kind: 'execute',
+            sessionId: 5,
+            mode: 'static',
+            prepared: prep.prepared,
+            market: { symbol: 'NQ1!', timeframe: '1', symbolInfo: { ticker: 'NQ1!', name: 'NQ1!' } },
+            bars,
+            inputs: { Mult: 1 },
+            props: {},
+        });
+
+        // Wait for the first run's fetchSeries request (and verify sessionId is attached).
+        await w.waitFor((ms) => ms.some((m) => m.kind === 'fetchSeries'));
+        const firstFetch = w.messages.find((m) => m.kind === 'fetchSeries');
+        if (!firstFetch || firstFetch.kind !== 'fetchSeries') throw new Error('missing fetchSeries');
+        expect(firstFetch.sessionId).toBe(5);
+
+        // Before first fetch resolves, send an update (bumps s.gen) and resolve the stale fetch.
+        w.send({ kind: 'update', sessionId: 5, inputs: { Mult: 3 } });
+        w.send({ kind: 'fetchSeriesResult', reqId: firstFetch.reqId, bars: secBars });
+
+        // First run finishes stale: must ack 'done' WITHOUT posting a model for Mult=1!
+        await w.waitFor((ms) => ms.filter((m) => m.kind === 'done').length >= 1);
+        expect(w.messages.filter((m) => m.kind === 'model')).toHaveLength(0);
+
+        // Second run completes; answer any fetchSeries request it issues.
+        const startTime = Date.now();
+        while (w.messages.filter((m) => m.kind === 'done').length < 2) {
+            if (Date.now() - startTime > 5000) throw new Error('timed out waiting for second run done');
+            const nextFetch = w.messages.find((m) => m.kind === 'fetchSeries' && m.reqId > firstFetch.reqId);
+            if (nextFetch && nextFetch.kind === 'fetchSeries') {
+                w.send({ kind: 'fetchSeriesResult', reqId: nextFetch.reqId, bars: secBars });
+                w.messages.splice(w.messages.indexOf(nextFetch), 1);
+            }
+            await new Promise((r) => setTimeout(r, 15));
+        }
+
+        const models = w.messages.filter((m): m is { kind: 'model'; sessionId: number; model: IndicatorModel } => m.kind === 'model').map((m) => m.model);
+        expect(models).toHaveLength(1);
+        const pts = (models[0]!.series[0] as { points: Array<{ value: number | null }> }).points;
+        expect(pts[pts.length - 1]!.value).toBe(300); // Mult=3, never the stale Mult=1!
+
+        // getContext returns snapshot before stop, and null after stop (lastCtx cleared).
+        w.send({ kind: 'getContext', sessionId: 5, reqId: 901 });
+        await w.waitFor((ms) => ms.some((m) => m.kind === 'contextResult' && m.reqId === 901));
+        const beforeStop = w.messages.find((m) => m.kind === 'contextResult' && m.reqId === 901);
+        expect(beforeStop && beforeStop.kind === 'contextResult' && beforeStop.snapshot).not.toBeNull();
+
+        w.send({ kind: 'stop', sessionId: 5 });
+        w.send({ kind: 'getContext', sessionId: 5, reqId: 902 });
+        await w.waitFor((ms) => ms.some((m) => m.kind === 'contextResult' && m.reqId === 902));
+        const afterStop = w.messages.find((m) => m.kind === 'contextResult' && m.reqId === 902);
+        expect(afterStop && afterStop.kind === 'contextResult' && afterStop.snapshot).toBeNull();
+    });
 });

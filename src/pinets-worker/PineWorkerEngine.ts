@@ -277,8 +277,10 @@ export class PineWorkerEngine implements ScriptingEngine {
             }
             // A tick: ship only the bars at/after the last sent one (>= — the forming bar
             // keeps its open time across updates; a heal's whole range arrives the same way).
-            const tail = bars.filter((b) => b.time >= s.lastSentTime);
-            if (tail.length === 0) return;
+            if (bars.length === 0 || bars[bars.length - 1]!.time < s.lastSentTime) return;
+            let start = bars.length - 1;
+            while (start > 0 && bars[start - 1]!.time >= s.lastSentTime) start -= 1;
+            const tail = bars.slice(start);
             this.postTo(s.worker, { kind: 'bars', sessionId, bars: tail });
             s.lastSentTime = tail[tail.length - 1]!.time;
             return;
@@ -316,6 +318,10 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.prepWorker = null;
         this.execWorkers.length = 0;
         this.sessions.clear();
+        for (const p of this.prepares.values()) p.reject(new Error('PineWorkerEngine terminated'));
+        this.prepares.clear();
+        for (const resolve of this.contextWaits.values()) resolve(null);
+        this.contextWaits.clear();
     }
 
     private barsOf(req: ExecutionRequest): OHLCV[] {
@@ -400,7 +406,7 @@ export class PineWorkerEngine implements ScriptingEngine {
                 return;
             }
             case 'fetchSeries':
-                void this.serveFetch(sourceWorker, msg.reqId, msg.symbol, msg.timeframe, msg.range);
+                void this.serveFetch(sourceWorker, msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
                 return;
             case 'fetchFootprints':
                 void this.serveFootprints(sourceWorker, msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
@@ -418,12 +424,14 @@ export class PineWorkerEngine implements ScriptingEngine {
     }
 
     /**
-     * Answer a worker's secondary-fetch request via the orchestrator's gateway. Any
-     * live session's `fetchSeries` works — they all route to the same chart-level
-     * cache-backed gateway (same provider, neutral by (symbol, timeframe)).
+     * Answer a worker's secondary-fetch request via the orchestrator's gateway. Prefer
+     * the asking session's `fetchSeries` when `sessionId` is known, falling back to any
+     * active session's gateway.
      */
-    private async serveFetch(worker: WorkerLike, reqId: number, symbol: string, timeframe: string, range: BarRange): Promise<void> {
-        const fetchSeries = [...this.sessions.values()].find((s) => s.req.fetchSeries)?.req.fetchSeries;
+    private async serveFetch(worker: WorkerLike, reqId: number, sessionId: number | undefined, symbol: string, timeframe: string, range: BarRange): Promise<void> {
+        const fetchSeries =
+            (sessionId !== undefined ? this.sessions.get(sessionId)?.req.fetchSeries : undefined) ??
+            [...this.sessions.values()].find((s) => s.req.fetchSeries)?.req.fetchSeries;
         if (!fetchSeries) {
             this.postTo(worker, { kind: 'fetchSeriesResult', reqId, bars: [] });
             return;

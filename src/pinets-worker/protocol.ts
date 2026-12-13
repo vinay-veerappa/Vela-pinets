@@ -84,7 +84,7 @@ export type WorkerToMain =
     | { kind: 'done'; sessionId: number }
     | { kind: 'reactsToViewport'; sessionId: number; value: boolean }
     | { kind: 'contextResult'; reqId: number; snapshot: EngineContextSnapshot | null }
-    | { kind: 'fetchSeries'; reqId: number; symbol: string; timeframe: string; range: BarRange }
+    | { kind: 'fetchSeries'; reqId: number; sessionId?: number; symbol: string; timeframe: string; range: BarRange }
     /** `sessionId`: the asking session — the main thread subscribes it to the source's change signal. */
     | { kind: 'fetchFootprints'; reqId: number; sessionId: number; symbol: string; timeframe: string; range: FootprintRange }
     | { kind: 'resolveImport'; reqId: number; path: string; info: PineLibraryImport };

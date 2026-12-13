@@ -68,6 +68,8 @@ interface Session {
     fetchSeries: FetchSeries;
     /** Progressive Stage 1 tail size (0 = disabled, single full pass). */
     tailBars: number;
+    /** True once a full-history static run has completed (prevents repeated Stage 1 previews on pan/tick). */
+    hasCompletedFullRun: boolean;
     /** Monotonic generation counter to cancel stale Stage 1 previews or pending Stage 2 timers. */
     gen: number;
     /** Deferred Stage 2 full-history stream timer (live sessions only). */
@@ -81,6 +83,7 @@ function effectiveCalcBarsCount(s: Session): number {
 
 /** True when two-stage tail-first execution should run a fast preview before full history. */
 function shouldUseProgressiveTail(s: Session): boolean {
+    if (s.hasCompletedFullRun) return false;
     if (s.tailBars <= 0 || s.bars.length <= s.tailBars * 2) return false;
     const calcBars = effectiveCalcBarsCount(s);
     if (calcBars > 0 && calcBars <= s.tailBars) return false;
@@ -111,12 +114,14 @@ let fetchReqId = 0;
  * secondary fetch (request.security) round-trips there as a request/response pair.
  * PineTS awaits the provider's getMarketData, so awaiting this round-trip is fine.
  */
-const fetchSeries: FetchSeries = (symbol, timeframe, range) =>
-    new Promise<OHLCV[]>((resolve, reject) => {
-        const reqId = ++fetchReqId;
-        pendingFetch.set(reqId, { resolve, reject });
-        post({ kind: 'fetchSeries', reqId, symbol, timeframe, range });
-    });
+const fetchSeriesFor =
+    (sessionId: number): FetchSeries =>
+    (symbol, timeframe, range) =>
+        new Promise<OHLCV[]>((resolve, reject) => {
+            const reqId = ++fetchReqId;
+            pendingFetch.set(reqId, { resolve, reject });
+            post({ kind: 'fetchSeries', reqId, sessionId, symbol, timeframe, range });
+        });
 
 /**
  * Worker-side footprint source of one session: the same request/response pattern as
@@ -169,6 +174,7 @@ function applyWorkerBar(s: Session, bar: OHLCV): void {
 function openFullLiveStream(s: Session): void {
     s.stream?.stop();
     s.stream = null;
+    s.lastCtx = null;
     if (s.stopped || s.bars.length === 0) return;
     s.stream = openLiveStream({
         token: s.prepared.token as PineToken,
@@ -184,9 +190,15 @@ function openFullLiveStream(s: Session): void {
         onModel: (model) => {
             if (!s.stopped) post({ kind: 'model', sessionId: s.id, model });
         },
-        onAlert: (alert) => post({ kind: 'alert', sessionId: s.id, alert }),
-        onWarning: (warning) => post({ kind: 'warning', sessionId: s.id, warning }),
-        onError: (e) => post(errorMessage(s.id, e)),
+        onAlert: (alert) => {
+            if (!s.stopped) post({ kind: 'alert', sessionId: s.id, alert });
+        },
+        onWarning: (warning) => {
+            if (!s.stopped) post({ kind: 'warning', sessionId: s.id, warning });
+        },
+        onError: (e) => {
+            if (!s.stopped) post(errorMessage(s.id, e));
+        },
     });
 }
 
@@ -289,16 +301,21 @@ async function runSession(s: Session): Promise<void> {
             footprints: s.footprints,
         });
         if (s.stopped) return;
+        if (s.gen !== gen) {
+            post({ kind: 'done', sessionId: s.id });
+            return;
+        }
         post({ kind: 'reactsToViewport', sessionId: s.id, value: outcome.reactsToViewport });
         for (const a of outcome.alerts) post({ kind: 'alert', sessionId: s.id, alert: a });
         for (const w of outcome.warnings) post({ kind: 'warning', sessionId: s.id, warning: w });
         s.lastCtx = outcome.ctx;
+        if (outcome.model) s.hasCompletedFullRun = true;
         // A null model = the run never executed (zero bars): post no model, but still
         // ack with 'done' so the main thread's pending-run bookkeeping balances.
         if (outcome.model) post({ kind: 'model', sessionId: s.id, model: outcome.model });
         post({ kind: 'done', sessionId: s.id });
     } catch (err) {
-        post(errorMessage(s.id, err));
+        if (!s.stopped) post(errorMessage(s.id, err));
     }
 }
 
@@ -328,8 +345,9 @@ ctx.addEventListener('message', (event) => {
                 stream: null,
                 lastCtx: null,
                 footprints: msg.footprints ? fetchFootprintsFor(msg.sessionId) : undefined,
-                fetchSeries: rememberRefusals(fetchSeries),
+                fetchSeries: rememberRefusals(fetchSeriesFor(msg.sessionId)),
                 tailBars: msg.progressiveTailBars ?? 0,
+                hasCompletedFullRun: false,
                 gen: 0,
                 stage2Timer: null,
             };
@@ -411,6 +429,8 @@ ctx.addEventListener('message', (event) => {
                 s.gen += 1;
                 clearStage2Timer(s);
                 s.stream?.stop(); // null-safe: a deferred live session never started
+                s.stream = null;
+                s.lastCtx = null;
             }
             sessions.delete(msg.sessionId);
             return;

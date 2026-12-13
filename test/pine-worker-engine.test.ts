@@ -413,4 +413,68 @@ describe('PineWorkerEngine (proxy)', () => {
         expect(msg2.restart).toBe(true);
         expect(msg2.bars).toHaveLength(4);
     });
+
+    it('terminate() rejects pending prepares and resolves pending contextWaits with null', async () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake });
+
+        const prepPromise = engine.prepare('//src', 'ind-term');
+        const session = engine.execute(makeReq(), { onModel: () => {} });
+        const ctxPromise = session.getContext!();
+
+        engine.terminate();
+
+        await expect(prepPromise).rejects.toThrow('PineWorkerEngine terminated');
+        await expect(ctxPromise).resolves.toBeNull();
+    });
+
+    it('serveFetch routes to the asking sessionId first and falls back when omitted', async () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake });
+        const s1Bars = [bar(101)];
+        const s2Bars = [bar(202)];
+
+        engine.execute(makeReq({ fetchSeries: async () => s1Bars }), { onModel: () => {} });
+        const sid1 = fake.last('execute')!.sessionId;
+        engine.execute(makeReq({ fetchSeries: async () => s2Bars }), { onModel: () => {} });
+        const sid2 = fake.last('execute')!.sessionId;
+
+        // With sessionId=sid2, serveFetch uses s2's fetchSeries (not s1's).
+        fake.reply({ kind: 'fetchSeries', reqId: 10, sessionId: sid2, symbol: 'ETHUSDT', timeframe: '60', range: { limit: 10 } });
+        await flush();
+        expect(fake.last('fetchSeriesResult')).toMatchObject({ reqId: 10, bars: s2Bars });
+
+        // With sessionId=sid1, serveFetch uses s1's fetchSeries.
+        fake.reply({ kind: 'fetchSeries', reqId: 11, sessionId: sid1, symbol: 'ETHUSDT', timeframe: '60', range: { limit: 10 } });
+        await flush();
+        expect(fake.last('fetchSeriesResult')).toMatchObject({ reqId: 11, bars: s1Bars });
+
+        // Without sessionId, falls back to an active session's fetchSeries.
+        fake.reply({ kind: 'fetchSeries', reqId: 12, symbol: 'ETHUSDT', timeframe: '60', range: { limit: 10 } });
+        await flush();
+        expect(fake.last('fetchSeriesResult')).toMatchObject({ reqId: 12, bars: s1Bars });
+    });
+
+    it('live notifyBars backward loop handles empty bars and stale lastSentTime safely', () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake });
+        const bars = [bar(10), bar(20), bar(30)];
+        const session = engine.execute(makeReq({ bars, getBars: () => bars, mode: 'live' }), { onModel: () => {} });
+
+        const countBarsMsgs = (): number => fake.posted.filter((m) => m.kind === 'bars').length;
+        // Truncated/empty bars or older than lastSentTime (30) → posts nothing.
+        bars.length = 0;
+        session.notifyBars();
+        expect(countBarsMsgs()).toBe(0);
+
+        bars.push(bar(10), bar(20));
+        session.notifyBars();
+        expect(countBarsMsgs()).toBe(0);
+
+        // Back at tip → ships forming + new bar.
+        bars.push(bar(30), bar(40));
+        session.notifyBars();
+        expect(countBarsMsgs()).toBe(1);
+        expect(fake.last('bars')!.bars.map((b) => b.time)).toEqual([30, 40]);
+    });
 });

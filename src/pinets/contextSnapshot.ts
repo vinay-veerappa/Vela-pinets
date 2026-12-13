@@ -65,7 +65,11 @@ export function snapshotFromCtx(ctx: unknown, phase: EngineContextSnapshot['phas
     if (run && want('plots')) {
         for (const p of run.plots) {
             if (p.key.startsWith('__')) continue; // engine-internal channels (drawings buffers)
-            plots[p.key] = p.data.map((pt) => ({ time: pt.time, value: cloneable(pt.value) ?? null }));
+            plots[p.key] = p.data.map((pt) => {
+                const v = pt.value;
+                const cloned = typeof v === 'object' && v !== null ? cloneable(v) : v;
+                return { time: pt.time, value: cloned ?? null };
+            });
         }
     }
     const variables: Record<string, unknown> = {};

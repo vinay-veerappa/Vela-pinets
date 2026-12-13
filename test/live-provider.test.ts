@@ -64,4 +64,68 @@ describe('makeLiveProvider (streaming provider contract)', () => {
         expect(asked).toEqual({ sym: 'ETHUSDT', tf: '240' });
         expect(sec).toHaveLength(1);
     });
+
+    it('skips full toKlines scan/allocation on idle and changed tail polls while preserving session closeTime', async () => {
+        const NY = { timezone: 'America/New_York', session: '0930-1600', session_extended: '0400-2000' };
+        const nyT = (d: number, h: number, m: number): number => Date.UTC(2026, 0, d, h + 5, m);
+        // 500 bars: bar 0 is pre-market (05:00 NY → infers extended session), last bar is 15:30 NY
+        const raw: OHLCV[] = [];
+        for (let i = 0; i < 499; i += 1) {
+            raw.push({ time: nyT(12, 5, 0) + i * 60_000, open: 100, high: 101, low: 99, close: 100, volume: 1 });
+        }
+        raw.push({ time: nyT(12, 15, 30), open: 100, high: 101, low: 99, close: 100, volume: 1 });
+
+        let nonTailReads = 0;
+        const proxied = new Proxy(raw, {
+            get(target, prop, receiver) {
+                if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                    const idx = Number(prop);
+                    if (idx < target.length - 2) nonTailReads += 1;
+                }
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+
+        let fpTo: number | undefined;
+        const p = makeLiveProvider(
+            () => proxied,
+            () => ({ symbol: 'AAPL', timeframe: '60', symbolInfo: NY as never }),
+            undefined,
+            async (_sym, _tf, range) => {
+                fpTo = range.to;
+                return [];
+            },
+        );
+
+        // Initial load (sDate == null) inspects full history once and learns inferred extended session.
+        const initial = await p.getMarketData('AAPL', '60');
+        expect(initial).toHaveLength(500);
+        nonTailReads = 0;
+
+        // First tail poll sets lastKey; subsequent idle poll must read zero non-tail elements.
+        const sDate = raw[raw.length - 1]!.time;
+        const firstTail = (await p.getMarketData('AAPL', '60', undefined, sDate)) as Array<{ closeTime?: number }>;
+        expect(firstTail).toHaveLength(1);
+        // Preserves extended closeTime (16:30 NY) even though only the 15:30 bar was converted!
+        expect(firstTail[0]!.closeTime).toBe(nyT(12, 16, 30));
+        expect(nonTailReads).toBe(0);
+
+        // Idle polls: zero non-tail reads and returns [] immediately.
+        expect(await p.getMarketData('AAPL', '60', undefined, sDate)).toEqual([]);
+        expect(await p.getMarketData('AAPL', '60', undefined, sDate)).toEqual([]);
+        expect(nonTailReads).toBe(0);
+
+        // Changed forming bar: only slices tail and reads zero earlier bars.
+        raw[raw.length - 1] = { ...raw[raw.length - 1]!, close: 105 };
+        const updated = (await p.getMarketData('AAPL', '60', undefined, sDate)) as Array<{ close: number; closeTime?: number }>;
+        expect(updated).toHaveLength(1);
+        expect(updated[0]!.close).toBe(105);
+        expect(updated[0]!.closeTime).toBe(nyT(12, 16, 30));
+        expect(nonTailReads).toBe(0);
+
+        // footprintSurface chartEnd callback computes end from last bar without scanning all bars.
+        await p.getFootprintData!('AAPL', '60', 500, raw[0]!.time);
+        expect(fpTo).toBe(nyT(12, 16, 30));
+        expect(nonTailReads).toBe(0);
+    });
 });

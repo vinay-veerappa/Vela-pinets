@@ -414,6 +414,14 @@ function tfMinutesFor(tf: string | undefined): number | null {
  * open→close span keep the offset of the open (off by the jump on those bars, twice a
  * year).
  */
+function hasExtendedBar(bars: OHLCV[], regular: { start: number; end: number }, extended: { start: number; end: number }, tz: string): boolean {
+    for (const b of bars) {
+        const m = wallMinuteOfDay(b.time, tz);
+        if (m != null && !inSpan(m, regular) && inSpan(m, extended)) return true;
+    }
+    return false;
+}
+
 function sessionCloser(bars: OHLCV[], tf: string | undefined, syminfo: unknown, session?: unknown): ((openMs: number) => number | null) | null {
     // `unknown` on purpose: callers hand over whatever symbol-info shape their feed
     // declares (the port type varies across host versions) — one narrowing here keeps
@@ -435,15 +443,9 @@ function sessionCloser(bars: OHLCV[], tf: string | undefined, syminfo: unknown, 
         // All-hours trading session (Vela 0.11.1+): prefer session_all, else extended.
         if (allHours) active = allHours;
         else if (extended) active = extended;
-    } else if (extended) {
+    } else if (extended && hasExtendedBar(bars, regular, extended, tz)) {
         // No (or unrecognised) request session: infer from the bars themselves.
-        for (const b of bars) {
-            const m = wallMinuteOfDay(b.time, tz);
-            if (m != null && !inSpan(m, regular) && inSpan(m, extended)) {
-                active = extended;
-                break;
-            }
-        }
+        active = extended;
     }
     return (openMs: number): number | null => {
         const m = wallMinuteOfDay(openMs, tz);
@@ -528,6 +530,27 @@ export function seriesEnd(klines: ReadonlyArray<Record<string, number>>, tf: str
     return tfMin == null || last.openTime == null ? undefined : last.openTime + tfMin * 60_000;
 }
 
+/** Where raw OHLCV bars end (last bar's session closeTime, else open + tf), without converting all bars to klines. */
+function barsEnd(bars: OHLCV[], tf: string | undefined, syminfo?: unknown, session?: unknown): number | undefined {
+    const last = bars[bars.length - 1];
+    if (!last) return undefined;
+    const closer = isTickTimeframe(tf) ? null : sessionCloser(bars, tf, syminfo, session);
+    const ct = closer?.(last.time);
+    if (ct != null) return ct;
+    const tfMin = tfMinutesFor(tf);
+    return tfMin == null ? undefined : last.time + tfMin * 60_000;
+}
+
+/** Infer whether an unspecified session is extended when `session_extended` is declared on `syminfo`. */
+function inferExtendedSession(bars: OHLCV[], syminfo: unknown): boolean {
+    const si = typeof syminfo === 'object' && syminfo != null ? (syminfo as Record<string, unknown>) : null;
+    const regular = sessionSpan(si?.session);
+    const extended = sessionSpan(si?.session_extended);
+    const tz = typeof si?.timezone === 'string' ? si.timezone : null;
+    if (regular == null || extended == null || tz == null) return false;
+    return hasExtendedBar(bars, regular, extended, tz);
+}
+
 /** True when PineTS is asking for the chart's own series (served in-memory) — addressed by {@link chartTickerOf}. */
 export function isChartSeries(sym: string | undefined, tf: string | undefined, market: ExecutionMarket): boolean {
     return (sym == null || sym === chartTickerOf(market)) && (tf == null || tf === market.timeframe);
@@ -571,10 +594,20 @@ export interface LiveProvider extends FootprintSurface {
 export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => ExecutionMarket, fetchSeries: FetchSeries | undefined, footprints?: FootprintSource): LiveProvider {
     let lastKey = '';
     let dirty = false;
+    let inferredExtended: boolean | undefined;
+    const effectiveSession = (bars: OHLCV[], tailBars: OHLCV[] | null, market: ExecutionMarket): 'regular' | 'extended' | 'all' | undefined => {
+        const declared = marketSession(market);
+        if (declared !== undefined) return declared;
+        if (bars.length === 0) return undefined;
+        if (inferredExtended === undefined) inferredExtended = inferExtendedSession(bars, market.symbolInfo);
+        else if (!inferredExtended && tailBars) inferredExtended = inferExtendedSession(tailBars, market.symbolInfo);
+        return inferredExtended ? 'extended' : 'regular';
+    };
     return {
         ...footprintSurface(footprints, () => getMarket().symbol, () => getMarket().timeframe, () => {
             const market = getMarket();
-            return seriesEnd(toKlines(getBars(), market.timeframe, market.symbolInfo), market.timeframe);
+            const bars = getBars();
+            return barsEnd(bars, market.timeframe, market.symbolInfo, effectiveSession(bars, null, market));
         }),
         markDirty: () => {
             dirty = true;
@@ -585,17 +618,23 @@ export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => Execut
             if (!isChartSeries(ticker, tf, market)) {
                 return secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker), marketSession(market));
             }
-            const klines = toKlines(getBars(), market.timeframe, market.symbolInfo, Date.now(), marketSession(market));
+            const bars = getBars();
             // Initial load (no sDate): full history.
-            if (sDate == null) return klines;
-            // Streaming update: only the forming candle + any newer bars.
-            const tail = klines.filter((k) => (k.openTime ?? 0) >= sDate);
-            const last = tail[tail.length - 1];
-            const sig = last ? `${tail.length}|${last.openTime}|${last.close}|${last.high}|${last.low}|${last.volume}` : '';
+            if (sDate == null) {
+                return toKlines(bars, market.timeframe, market.symbolInfo, Date.now(), effectiveSession(bars, null, market));
+            }
+            // Streaming update: check tail signature directly before converting any bars to klines.
+            const last = bars[bars.length - 1];
+            const hasTail = last != null && last.time >= sDate;
+            const sig = hasTail ? `${bars.length}|${last.time}|${last.open}|${last.high}|${last.low}|${last.close}|${last.volume ?? 0}` : '';
             if (!dirty && sig === lastKey) return []; // unchanged → no re-execution
             dirty = false;
             lastKey = sig;
-            return tail;
+            if (!hasTail) return [];
+            let start = bars.length - 1;
+            while (start > 0 && bars[start - 1]!.time >= sDate) start -= 1;
+            const tailBars = bars.slice(start);
+            return toKlines(tailBars, market.timeframe, market.symbolInfo, Date.now(), effectiveSession(bars, tailBars, market));
         },
         getSymbolInfo: async (ticker) => syminfoForSymbol(getMarket(), ticker),
     };
