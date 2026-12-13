@@ -201,7 +201,7 @@ async function runLiveTailThenFull(s: Session, gen: number): Promise<void> {
         const token = s.prepared.token as PineToken;
         const tail = s.bars.slice(-s.tailBars);
         const outcome = await runPineStatic({
-            ind: indicatorFor(s.cache, token.source, s.inputs, s.props),
+            ind: indicatorFor(s.cache, token.source, s.inputs, s.props, s.prepared.inputs),
             bars: tail,
             market: s.market,
             visibleRange: s.visibleRange,
@@ -252,7 +252,7 @@ async function runSession(s: Session): Promise<void> {
         if (shouldUseProgressiveTail(s)) {
             const tail = s.bars.slice(-s.tailBars);
             const preview = await runPineStatic({
-                ind: indicatorFor(s.cache, token.source, s.inputs, s.props),
+                ind: indicatorFor(s.cache, token.source, s.inputs, s.props, s.prepared.inputs),
                 bars: tail,
                 market: s.market,
                 visibleRange: s.visibleRange,
@@ -277,7 +277,7 @@ async function runSession(s: Session): Promise<void> {
             }
         }
         const outcome = await runPineStatic({
-            ind: indicatorFor(s.cache, token.source, s.inputs, s.props),
+            ind: indicatorFor(s.cache, token.source, s.inputs, s.props, s.prepared.inputs),
             bars: s.bars,
             market: s.market,
             visibleRange: s.visibleRange,
