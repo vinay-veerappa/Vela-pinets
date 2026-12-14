@@ -308,6 +308,8 @@ export async function runPineStatic(opts: {
     // guarded so the engine still runs on a release without the knob.
     pine.setMaxLoops?.(5_000_000);
     pine.setMaxFunctionCalls?.(5_000_000);
+    pine.setMaxProviderRawBars?.(1_000_000);
+    pine.setMaxProviderCalls?.(1_000_000);
     const libraries = (prepared.token as PineToken).libraries;
     if (libraries) pine.setImportResolver(linkerFor(libraries));
     await pine.ready();
@@ -687,6 +689,8 @@ export function openLiveStream(opts: {
     const pine = new PineTS(provider as never, chartTickerOf(opts.market()), opts.market().timeframe, initialLen);
     pine.setMaxLoops?.(5_000_000); // see runPineStatic: sized for this host's own scripts
     pine.setMaxFunctionCalls?.(5_000_000);
+    pine.setMaxProviderRawBars?.(1_000_000);
+    pine.setMaxProviderCalls?.(1_000_000);
     if (opts.token.libraries) pine.setImportResolver(linkerFor(opts.token.libraries));
     if (opts.visibleRange) pine.setVisibleRange(opts.visibleRange.left, opts.visibleRange.right);
     const evt = pine.stream(ind, { live: true, interval: 1000, pageSize: initialLen }) as {
