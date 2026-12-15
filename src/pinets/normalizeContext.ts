@@ -80,10 +80,16 @@ function dedupeByTime(data: PinePlotPoint[]): PinePlotPoint[] {
  * the static scan. Key-counting (not presence) on purpose: some PineTS versions
  * default-initialize `indicator` to an empty object.
  */
+function hasOwnKeys(obj: Record<string, unknown> | undefined): boolean {
+    if (!obj) return false;
+    for (const _ in obj) return true;
+    return false;
+}
+
 export function declarationExecuted(ctx: unknown): boolean {
     const c = (ctx ?? {}) as RawContext;
     const root = c.fullContext ?? c;
-    return Object.keys({ ...root.indicator, ...root.strategy?.config }).length > 0;
+    return hasOwnKeys(root.indicator) || hasOwnKeys(root.strategy?.config);
 }
 
 /**

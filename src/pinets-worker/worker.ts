@@ -3,6 +3,7 @@ import {
     indicatorFor,
     runPineStatic,
     openLiveStream,
+    createSecondarySeriesCache,
     type IndicatorCache,
     type PineLibraryImport,
     type PineLibraryResolver,
@@ -74,6 +75,31 @@ interface Session {
     gen: number;
     /** Deferred Stage 2 full-history stream timer (live sessions only). */
     stage2Timer: ReturnType<typeof setTimeout> | null;
+    /** Active run/stream AbortController — aborted immediately on stop/update/restart. */
+    abort: AbortController | null;
+}
+
+const sharedSecCache = createSecondarySeriesCache();
+const REQUEST_SECURITY_RE = /\brequest\.security(?:_lower_tf)?\b/;
+
+function abortSessionWork(s: Session): void {
+    if (s.abort) {
+        s.abort.abort();
+        s.abort = null;
+    }
+}
+
+function nextAbortSignal(s: Session): AbortSignal {
+    abortSessionWork(s);
+    const ctrl = new AbortController();
+    s.abort = ctrl;
+    return ctrl.signal;
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted) return true;
+    const code = (err as { code?: unknown } | null)?.code;
+    return code === 'CANCELLED';
 }
 
 function effectiveCalcBarsCount(s: Session): number {
@@ -85,6 +111,9 @@ function effectiveCalcBarsCount(s: Session): number {
 function shouldUseProgressiveTail(s: Session): boolean {
     if (s.hasCompletedFullRun) return false;
     if (s.tailBars <= 0 || s.bars.length <= s.tailBars * 2) return false;
+    // Scripts using request.security / request.security_lower_tf would fetch and
+    // execute all secondary contexts twice under Stage 1 + Stage 2 — run once on full depth.
+    if (REQUEST_SECURITY_RE.test((s.prepared.token as PineToken).source)) return false;
     const calcBars = effectiveCalcBarsCount(s);
     if (calcBars > 0 && calcBars <= s.tailBars) return false;
     return true;
@@ -176,6 +205,7 @@ function openFullLiveStream(s: Session): void {
     s.stream = null;
     s.lastCtx = null;
     if (s.stopped || s.bars.length === 0) return;
+    const signal = nextAbortSignal(s);
     s.stream = openLiveStream({
         token: s.prepared.token as PineToken,
         cache: s.cache,
@@ -187,6 +217,9 @@ function openFullLiveStream(s: Session): void {
         fetchSeries: s.fetchSeries,
         footprints: s.footprints,
         visibleRange: s.visibleRange,
+        secCache: sharedSecCache,
+        signal,
+        eventDriven: true,
         onModel: (model) => {
             if (!s.stopped) post({ kind: 'model', sessionId: s.id, model });
         },
@@ -200,7 +233,7 @@ function openFullLiveStream(s: Session): void {
             if (!s.stopped) post({ kind: 'warning', sessionId: s.id, warning });
         },
         onError: (e) => {
-            if (!s.stopped) post(errorMessage(s.id, e));
+            if (!s.stopped && !isAbortError(e, signal)) post(errorMessage(s.id, e));
         },
     });
 }
@@ -212,6 +245,7 @@ function openFullLiveStream(s: Session): void {
  * incremental stream. Any `stop`, `update`, or `restart` bumps `s.gen` and cancels cleanly.
  */
 async function runLiveTailThenFull(s: Session, gen: number): Promise<void> {
+    const signal = nextAbortSignal(s);
     try {
         const token = s.prepared.token as PineToken;
         const tail = s.bars.slice(-s.tailBars);
@@ -226,6 +260,8 @@ async function runLiveTailThenFull(s: Session, gen: number): Promise<void> {
             props: s.props,
             fetchSeries: s.fetchSeries,
             footprints: s.footprints,
+            secCache: sharedSecCache,
+            signal,
         });
         if (s.stopped || s.gen !== gen) return;
         s.lastCtx = outcome.ctx;
@@ -237,7 +273,7 @@ async function runLiveTailThenFull(s: Session, gen: number): Promise<void> {
             if (!s.stopped && s.gen === gen) openFullLiveStream(s);
         }, 50);
     } catch (err) {
-        if (!s.stopped && s.gen === gen) post(errorMessage(s.id, err));
+        if (!s.stopped && s.gen === gen && !isAbortError(err, signal)) post(errorMessage(s.id, err));
     }
 }
 
@@ -248,6 +284,7 @@ async function runLiveTailThenFull(s: Session, gen: number): Promise<void> {
  */
 function startStream(s: Session): void {
     clearStage2Timer(s);
+    abortSessionWork(s);
     s.stream?.stop();
     s.stream = null;
     const gen = ++s.gen;
@@ -262,6 +299,7 @@ function startStream(s: Session): void {
 async function runSession(s: Session): Promise<void> {
     if (s.stopped) return;
     const gen = s.gen;
+    const signal = nextAbortSignal(s);
     try {
         const token = s.prepared.token as PineToken;
         if (shouldUseProgressiveTail(s)) {
@@ -277,6 +315,8 @@ async function runSession(s: Session): Promise<void> {
                 props: s.props,
                 fetchSeries: s.fetchSeries,
                 footprints: s.footprints,
+                secCache: sharedSecCache,
+                signal,
             });
             if (s.stopped) return;
             if (s.gen === gen && preview.model) {
@@ -302,6 +342,8 @@ async function runSession(s: Session): Promise<void> {
             props: s.props,
             fetchSeries: s.fetchSeries,
             footprints: s.footprints,
+            secCache: sharedSecCache,
+            signal,
         });
         if (s.stopped) return;
         if (s.gen !== gen) {
@@ -318,7 +360,12 @@ async function runSession(s: Session): Promise<void> {
         if (outcome.model) post({ kind: 'model', sessionId: s.id, model: outcome.model });
         post({ kind: 'done', sessionId: s.id });
     } catch (err) {
-        if (!s.stopped) post(errorMessage(s.id, err));
+        if (s.stopped) return;
+        if (s.gen !== gen || isAbortError(err, signal)) {
+            post({ kind: 'done', sessionId: s.id });
+            return;
+        }
+        post(errorMessage(s.id, err));
     }
 }
 
@@ -353,6 +400,7 @@ ctx.addEventListener('message', (event) => {
                 hasCompletedFullRun: false,
                 gen: 0,
                 stage2Timer: null,
+                abort: null,
             };
             sessions.set(s.id, s);
             if (s.mode === 'live') {
@@ -375,6 +423,7 @@ ctx.addEventListener('message', (event) => {
             if (s.deferred) post({ kind: 'done', sessionId: s.id }); // merged; the deferred first run picks it up
             else {
                 s.gen += 1;
+                abortSessionWork(s);
                 enqueueRun(s);
             }
             return;
@@ -391,6 +440,7 @@ ctx.addEventListener('message', (event) => {
             if (s.deferred) post({ kind: 'done', sessionId: s.id }); // merged; the deferred first run picks it up
             else {
                 s.gen += 1;
+                abortSessionWork(s);
                 enqueueRun(s);
             }
             return;
@@ -401,6 +451,7 @@ ctx.addEventListener('message', (event) => {
             s.bars = msg.bars;
             s.deferred = false; // only 'complete'/tick notifications reach the worker — run now
             s.gen += 1;
+            abortSessionWork(s);
             enqueueRun(s);
             return;
         }
@@ -414,8 +465,9 @@ ctx.addEventListener('message', (event) => {
                 startStream(s);
                 return;
             }
-            // Tail delta: the stream's own poll notices via the provider signature — no poke needed.
+            // Tail delta: merge into worker-local array and wake event-driven stream immediately.
             for (const b of msg.bars) applyWorkerBar(s, b);
+            s.stream?.wake();
             return;
         }
         case 'getContext': {
@@ -431,6 +483,7 @@ ctx.addEventListener('message', (event) => {
                 s.stopped = true;
                 s.gen += 1;
                 clearStage2Timer(s);
+                abortSessionWork(s);
                 s.stream?.stop(); // null-safe: a deferred live session never started
                 s.stream = null;
                 s.lastCtx = null;

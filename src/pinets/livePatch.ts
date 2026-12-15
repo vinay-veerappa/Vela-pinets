@@ -247,9 +247,10 @@ function fastSig(arr: readonly unknown[] | undefined): string {
     return JSON.stringify(arr);
 }
 
-function tailWindowSig(data: PinePlotPoint[], start: number, cls: 'barcolor' | 'background' | 'markers'): string {
+function tailWindowSig(data: PinePlotPoint[], start: number, cls: 'barcolor' | 'background' | 'markers', end = data.length): string {
     let sig = '';
-    for (let i = start; i < data.length; i += 1) {
+    const limit = Math.min(end, data.length);
+    for (let i = start; i < limit; i += 1) {
         const d = data[i]!;
         if (cls === 'barcolor') {
             sig += `${d.time}:${normColor(d.options?.color) ?? ''};`;
@@ -387,6 +388,11 @@ function extractTrades(root: RawContext): TradeExecution[] {
 export class LiveModelPatcher {
     private baseline: LiveBaseline | null = null;
     private lastModel: IndicatorModel | null = null;
+    private readonly retainModel: boolean;
+
+    constructor(opts: { retainModel?: boolean } = {}) {
+        this.retainModel = opts.retainModel ?? true;
+    }
 
     reset(): void {
         this.baseline = null;
@@ -410,7 +416,7 @@ export class LiveModelPatcher {
         if (delta === 'noop') {
             return { kind: 'noop' };
         }
-        if (this.lastModel) {
+        if (this.retainModel && this.lastModel) {
             this.lastModel = applyModelDelta(this.lastModel, delta);
         }
         return { kind: 'delta', delta };
@@ -432,7 +438,7 @@ export class LiveModelPatcher {
         buildFull: (ctx: unknown) => IndicatorModel,
     ): LivePatchOutcome {
         const model = buildFull(ctx);
-        this.lastModel = model;
+        this.lastModel = this.retainModel ? model : null;
         this.baseline = this.captureBaseline(root, plotsObj, model, instanceId);
         return { kind: 'full', model };
     }
@@ -677,8 +683,8 @@ export class LiveModelPatcher {
             if (data.length === g.prevLen) {
                 if (sig !== g.prevTailSig) return null;
             } else {
-                // Verify prior tail segment unchanged and newly appended bars are all inactive.
-                const prevSigNow = tailWindowSig(data.slice(0, g.prevLen), start, g.cls);
+                // Verify prior tail segment unchanged (0 allocations) and newly appended bars are all inactive.
+                const prevSigNow = tailWindowSig(data, start, g.cls, g.prevLen);
                 if (prevSigNow !== g.prevTailSig) return null;
                 for (let i = g.prevLen; i < data.length; i += 1) {
                     const d = data[i]!;

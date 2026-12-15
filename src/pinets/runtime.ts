@@ -273,6 +273,25 @@ export function indicatorFor(
     return cache.lastInd;
 }
 
+const HOST_PINE_BUDGET_OPTS = {
+    maxLoops: 5_000_000,
+    maxFunctionCalls: 5_000_000,
+    maxBars: 500_000,
+    maxMemoryBytes: 256 * 1024 * 1024,
+    maxProviderRawBars: 1_000_000,
+    maxProviderCalls: 1_000_000,
+} as const;
+
+/** Shared secondary-series cache reusable across all sessions inside one worker. */
+export interface SecondarySeriesCache {
+    tail: Map<string, { lastFetchMs: number; lastSig: string; inflight?: Promise<Array<Record<string, number>>> }>;
+    init: Map<string, { fetchedAt: number; promise: Promise<Array<Record<string, number>>> }>;
+}
+
+export function createSecondarySeriesCache(): SecondarySeriesCache {
+    return { tail: new Map(), init: new Map() };
+}
+
 /** Run a prepared script once over `bars`, returning the neutral model + alerts/warnings. */
 export async function runPineStatic(opts: {
     ind: InstanceType<typeof Indicator>;
@@ -286,31 +305,44 @@ export async function runPineStatic(opts: {
     fetchSeries: FetchSeries | undefined;
     /** Host order-flow source behind `request.footprint()`; absent ≡ the call answers `na`. */
     footprints?: FootprintSource;
+    /** Optional worker-level shared secondary cache to coalesce MTF/LTF fetches across sessions. */
+    secCache?: SecondarySeriesCache;
+    /** Optional abort signal to cancel an in-flight static run immediately on stop/supersede. */
+    signal?: AbortSignal;
 }): Promise<PineRunResult> {
-    const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints } = opts;
+    const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints, secCache, signal } = opts;
     ensurePineTablePatch();
     ensurePineMarkerPatch();
     const klines = toKlines(bars, market.timeframe, market.symbolInfo, Date.now(), marketSession(market));
-    // The virtual provider: serve the chart's own series in-memory (the bars Vela
-    // owns), but route any OTHER (symbol, timeframe) — i.e. request.security HTF/LTF/
-    // cross-symbol — back to Vela's cache-backed gateway. PineTS reuses this same
-    // provider for its secondary contexts, so MTF data is real and timeframe-separated.
-    // Footprints ride the same object as PineTS's optional `getFootprintData` surface,
-    // present only when the host supplied a source.
+    const initCache = secCache?.init;
     const source = {
-        getMarketData: (sym?: string, tf?: string, limit?: number, sDate?: number, eDate?: number) =>
-            isChartSeries(sym, tf, market) ? Promise.resolve(klines) : secondaryKlines(fetchSeries, sym, tf, limit, sDate, eDate, syminfoForSymbol(market, sym), marketSession(market)),
+        getMarketData: (sym?: string, tf?: string, limit?: number, sDate?: number, eDate?: number) => {
+            if (isChartSeries(sym, tf, market)) return Promise.resolve(klines);
+            const session = marketSession(market);
+            const initKey = `${sym ?? ''}|${tf ?? ''}|${String(session ?? '')}|${limit ?? ''}|${sDate ?? ''}|${eDate ?? ''}`;
+            const now = Date.now();
+            const cached = initCache?.get(initKey);
+            if (cached && now - cached.fetchedAt < SECONDARY_INIT_COALESCE_TTL_MS) {
+                return cached.promise;
+            }
+            const promise = secondaryKlines(fetchSeries, sym, tf, limit, sDate, eDate, syminfoForSymbol(market, sym), session)
+                .catch((err) => {
+                    initCache?.delete(initKey);
+                    throw err;
+                });
+            if (initCache) {
+                if (initCache.size > 128) initCache.clear();
+                initCache.set(initKey, { fetchedAt: now, promise });
+            }
+            return promise;
+        },
         getSymbolInfo: async (sym?: string) => syminfoForSymbol(market, sym),
         ...footprintSurface(footprints, () => market.symbol, () => market.timeframe, () => seriesEnd(klines, market.timeframe)),
     };
-    const pine = new PineTS(source as never, chartTickerOf(market), market.timeframe, klines.length);
-    // The host's own indicator library contains scripts whose loops need more than
-    // pinets' 500k-iteration default (CurrentDayMedian). Keep a bound, sized for this app;
-    // guarded so the engine still runs on a release without the knob.
-    pine.setMaxLoops?.(5_000_000);
-    pine.setMaxFunctionCalls?.(5_000_000);
-    pine.setMaxProviderRawBars?.(1_000_000);
-    pine.setMaxProviderCalls?.(1_000_000);
+    const pine = new PineTS(source as never, chartTickerOf(market), market.timeframe, klines.length, undefined, undefined, {
+        ...HOST_PINE_BUDGET_OPTS,
+        ...(signal ? { signal } : {}),
+    });
     const libraries = (prepared.token as PineToken).libraries;
     if (libraries) pine.setImportResolver(linkerFor(libraries));
     await pine.ready();
@@ -571,7 +603,11 @@ export async function secondaryKlines(
     session?: unknown,
 ): Promise<Array<Record<string, number>>> {
     if (!fetchSeries || !sym || !tf) return [];
-    const bars = await fetchSeries(sym, tf, { from: sDate, to: eDate, limit });
+    const range: Record<string, unknown> = { from: sDate, to: eDate, limit };
+    if (session === 'regular' || session === 'extended' || session === 'all') {
+        range.session = session;
+    }
+    const bars = await fetchSeries(sym, tf, range as never);
     return toKlines(bars, tf, syminfo, Date.now(), session);
 }
 
@@ -605,15 +641,21 @@ const SECONDARY_CALENDAR_TAIL_TTL_MS = 300_000;
 const SECONDARY_INTRADAY_TAIL_TTL_MS = 3_000;
 const SECONDARY_INIT_COALESCE_TTL_MS = 10_000;
 
-export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => ExecutionMarket, fetchSeries: FetchSeries | undefined, footprints?: FootprintSource): LiveProvider {
+export function makeLiveProvider(
+    getBars: () => OHLCV[],
+    getMarket: () => ExecutionMarket,
+    fetchSeries: FetchSeries | undefined,
+    footprints?: FootprintSource,
+    secCache?: SecondarySeriesCache,
+): LiveProvider {
     let lastKey = '';
     let dirty = false;
     let inferredExtended: boolean | undefined;
-    // Per-secondary-series cache/throttle: prevents `PineTS.updateTail()` from re-fetching
-    // unchanged Daily/Weekly/Monthly settlement bars or hammering intraday HTF histories
-    // on every 1s quote tick across multiple `request.security()` call sites.
-    const secTailState = new Map<string, { lastFetchMs: number; lastSig: string; inflight?: Promise<Array<Record<string, number>>> }>();
-    const secInitCache = new Map<string, { fetchedAt: number; promise: Promise<Array<Record<string, number>>> }>();
+    // Per-worker (when shared) or per-session secondary cache/throttle: prevents
+    // `PineTS.updateTail()` from re-fetching unchanged Daily/Weekly/Monthly settlement
+    // bars or hammering intraday HTF/LTF histories across multiple indicators.
+    const secTailState = secCache?.tail ?? new Map<string, { lastFetchMs: number; lastSig: string; inflight?: Promise<Array<Record<string, number>>> }>();
+    const secInitCache = secCache?.init ?? new Map<string, { fetchedAt: number; promise: Promise<Array<Record<string, number>>> }>();
     const effectiveSession = (bars: OHLCV[], tailBars: OHLCV[] | null, market: ExecutionMarket): 'regular' | 'extended' | 'all' | undefined => {
         const declared = marketSession(market);
         if (declared !== undefined) return declared;
@@ -717,6 +759,8 @@ export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => Execut
 /** A running live stream (see {@link openLiveStream}). */
 export interface LiveStreamHandle {
     stop(): void;
+    /** Wake an event-driven stream immediately when a live bar delta arrives. */
+    wake(): void;
     setVisibleRange(left: number, right: number): void;
     /** Force the next poll through the provider's dedupe (e.g. after a viewport change). */
     markDirty(): void;
@@ -744,6 +788,12 @@ export function openLiveStream(opts: {
     /** Host order-flow source behind `request.footprint()`; absent ≡ the call answers `na`. */
     footprints?: FootprintSource;
     visibleRange?: VisibleBarRange;
+    /** Optional worker-level shared secondary cache to coalesce MTF/LTF fetches across sessions. */
+    secCache?: SecondarySeriesCache;
+    /** Optional abort signal propagated into PineTS ExecutionBudget. */
+    signal?: AbortSignal;
+    /** When true, sleep longer between idle polls and rely on `handle.wake()` when bars arrive. */
+    eventDriven?: boolean;
     onModel(model: IndicatorModel): void;
     /** Optional incremental delta receiver: when supplied, steady-state live ticks send
      *  compact tail deltas instead of full IndicatorModels (and suppress no-op ticks). */
@@ -760,21 +810,28 @@ export function openLiveStream(opts: {
     // pageSize = full length: the initial drain must emit ONE complete model (a smaller
     // page would mount a partial one); ≥1 so an empty array can't zero the page size.
     const initialLen = Math.max(1, bars.length);
-    const provider = makeLiveProvider(opts.bars, opts.market, opts.fetchSeries, opts.footprints);
-    const pine = new PineTS(provider as never, chartTickerOf(opts.market()), opts.market().timeframe, initialLen);
-    pine.setMaxLoops?.(5_000_000); // see runPineStatic: sized for this host's own scripts
-    pine.setMaxFunctionCalls?.(5_000_000);
-    pine.setMaxProviderRawBars?.(1_000_000);
-    pine.setMaxProviderCalls?.(1_000_000);
+    const provider = makeLiveProvider(opts.bars, opts.market, opts.fetchSeries, opts.footprints, opts.secCache);
+    const pine = new PineTS(provider as never, chartTickerOf(opts.market()), opts.market().timeframe, initialLen, undefined, undefined, {
+        ...HOST_PINE_BUDGET_OPTS,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+    });
     if (opts.token.libraries) pine.setImportResolver(linkerFor(opts.token.libraries));
     if (opts.visibleRange) pine.setVisibleRange(opts.visibleRange.left, opts.visibleRange.right);
-    const evt = pine.stream(ind, { live: true, interval: 1000, pageSize: initialLen }) as {
+    const evt = pine.stream(ind, {
+        live: true,
+        interval: opts.eventDriven ? 60_000 : 1000,
+        minTickDelayMs: opts.eventDriven ? 0 : 1000,
+        pageSize: initialLen,
+    }) as {
         on(e: string, cb: (arg: unknown) => void): void;
         stop(): void;
+        wake?(): void;
     };
     let stopped = false;
     let lastCtx: unknown = null;
-    const patcher = new LiveModelPatcher();
+    // Worker-mode delta streams never read `lastModel` inside the worker — skip retaining
+    // a duplicate full IndicatorModel and slicing O(N) series arrays on every tick.
+    const patcher = new LiveModelPatcher({ retainModel: !opts.onDelta });
     const buildFull = (c: unknown): IndicatorModel =>
         pineCtxToModel(c, opts.token.instanceId, opts.prepared, opts.inputs, opts.props ?? {}, anchorTime);
     evt.on('data', (ctx) => {
@@ -805,11 +862,18 @@ export function openLiveStream(opts: {
             stopped = true;
             evt.stop();
         },
+        wake: () => {
+            if (!stopped) evt.wake?.();
+        },
         setVisibleRange: (left, right) => {
             pine.setVisibleRange(left, right);
             provider.markDirty();
+            if (!stopped) evt.wake?.();
         },
-        markDirty: () => provider.markDirty(),
+        markDirty: () => {
+            provider.markDirty();
+            if (!stopped) evt.wake?.();
+        },
         lastCtx: () => lastCtx,
     };
 }

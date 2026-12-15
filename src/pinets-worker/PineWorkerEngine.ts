@@ -167,7 +167,7 @@ export class PineWorkerEngine implements ScriptingEngine {
     private readonly prepares = new Map<number, { resolve: (p: PreparedScript) => void; reject: (e: Error) => void }>();
     private readonly sessions = new Map<number, SessionEntry>();
     private reqId = 0;
-    private readonly contextWaits = new Map<number, (snap: EngineContextSnapshot | null) => void>();
+    private readonly contextWaits = new Map<number, { sessionId: number; resolve: (snap: EngineContextSnapshot | null) => void }>();
     private sessionId = 0;
 
     constructor(opts: PineWorkerOptions = {}) {
@@ -254,7 +254,7 @@ export class PineWorkerEngine implements ScriptingEngine {
             getContext: (select) =>
                 new Promise<EngineContextSnapshot | null>((resolve) => {
                     const reqId = ++this.reqId;
-                    this.contextWaits.set(reqId, resolve);
+                    this.contextWaits.set(reqId, { sessionId, resolve });
                     this.postTo(entry.worker, { kind: 'getContext', sessionId, reqId, select });
                 }),
             stop: () => {
@@ -262,6 +262,12 @@ export class PineWorkerEngine implements ScriptingEngine {
                 entry.footprints?.stop();
                 entry.slot.sessions.delete(sessionId);
                 this.sessions.delete(sessionId);
+                for (const [reqId, w] of this.contextWaits) {
+                    if (w.sessionId === sessionId) {
+                        this.contextWaits.delete(reqId);
+                        w.resolve(null);
+                    }
+                }
             },
             update: (inputs, props) => {
                 const msg: MainToWorker = { kind: 'update', sessionId, inputs, ...(props ? { props } : {}) };
@@ -383,7 +389,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.sessions.clear();
         for (const p of this.prepares.values()) p.reject(new Error('PineWorkerEngine terminated'));
         this.prepares.clear();
-        for (const resolve of this.contextWaits.values()) resolve(null);
+        for (const w of this.contextWaits.values()) w.resolve(null);
         this.contextWaits.clear();
     }
 
@@ -395,6 +401,40 @@ export class PineWorkerEngine implements ScriptingEngine {
         if (!this.attachedWorkers.has(worker)) {
             this.attachedWorkers.add(worker);
             worker.addEventListener('message', (e) => this.onMessage(worker, e.data as WorkerToMain));
+            const onFault = (ev: unknown): void => {
+                const msg = (ev as { message?: string } | null)?.message || 'Pine worker crashed unexpectedly';
+                if (worker === this.prepWorker) {
+                    this.prepWorker = null;
+                    for (const [id, p] of this.prepares) {
+                        this.prepares.delete(id);
+                        p.reject(new Error(msg));
+                    }
+                }
+                const slotIdx = this.execWorkers.findIndex((s) => s.worker === worker);
+                if (slotIdx >= 0) {
+                    const slot = this.execWorkers[slotIdx]!;
+                    this.execWorkers.splice(slotIdx, 1);
+                    for (const sid of [...slot.sessions]) {
+                        const s = this.sessions.get(sid);
+                        if (s) {
+                            s.handlers.onError?.(new Error(msg));
+                            s.footprints?.stop();
+                            this.sessions.delete(sid);
+                        }
+                        for (const [reqId, w] of this.contextWaits) {
+                            if (w.sessionId === sid) {
+                                this.contextWaits.delete(reqId);
+                                w.resolve(null);
+                            }
+                        }
+                    }
+                }
+                try { worker.terminate(); } catch { /* already dead */ }
+            };
+            if (typeof Worker !== 'undefined' && worker instanceof Worker) {
+                worker.addEventListener('error', onFault);
+                worker.addEventListener('messageerror', onFault);
+            }
         }
         return worker;
     }
@@ -492,21 +532,21 @@ export class PineWorkerEngine implements ScriptingEngine {
             case 'contextResult': {
                 const waiter = this.contextWaits.get(msg.reqId);
                 this.contextWaits.delete(msg.reqId);
-                waiter?.(msg.snapshot);
+                waiter?.resolve(msg.snapshot);
                 return;
             }
         }
     }
 
     /**
-     * Answer a worker's secondary-fetch request via the orchestrator's gateway. Prefer
-     * the asking session's `fetchSeries` when `sessionId` is known, falling back to any
-     * active session's gateway.
+     * Answer a worker's secondary-fetch request via the orchestrator's gateway. If
+     * `sessionId` was already stopped, answer empty instead of borrowing another cell's gateway.
      */
     private async serveFetch(worker: WorkerLike, reqId: number, sessionId: number | undefined, symbol: string, timeframe: string, range: BarRange): Promise<void> {
         const fetchSeries =
-            (sessionId !== undefined ? this.sessions.get(sessionId)?.req.fetchSeries : undefined) ??
-            [...this.sessions.values()].find((s) => s.req.fetchSeries)?.req.fetchSeries;
+            sessionId !== undefined
+                ? this.sessions.get(sessionId)?.req.fetchSeries
+                : [...this.sessions.values()].find((s) => s.req.fetchSeries)?.req.fetchSeries;
         if (!fetchSeries) {
             this.postTo(worker, { kind: 'fetchSeriesResult', reqId, bars: [] });
             return;
