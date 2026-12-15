@@ -284,8 +284,31 @@ const HOST_PINE_BUDGET_OPTS = {
 
 /** Shared secondary-series cache reusable across all sessions inside one worker. */
 export interface SecondarySeriesCache {
-    tail: Map<string, { lastFetchMs: number; lastSig: string; inflight?: Promise<Array<Record<string, number>>> }>;
+    tail: Map<string, {
+        lastFetchMs: number;
+        lastSig: string;
+        rev: number;
+        lastTail: Array<Record<string, number>>;
+        inflight?: Promise<Array<Record<string, number>>>;
+    }>;
     init: Map<string, { fetchedAt: number; promise: Promise<Array<Record<string, number>>> }>;
+}
+
+const MAX_SEC_INIT_CACHE_ENTRIES = 32;
+
+function pruneSecInitCache(
+    cache: Map<string, { fetchedAt: number; promise: Promise<Array<Record<string, number>>> }>,
+    now: number,
+): void {
+    if (cache.size < 8) return;
+    for (const [k, entry] of cache) {
+        if (now - entry.fetchedAt >= SECONDARY_INIT_COALESCE_TTL_MS) cache.delete(k);
+    }
+    while (cache.size >= MAX_SEC_INIT_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+    }
 }
 
 export function createSecondarySeriesCache(): SecondarySeriesCache {
@@ -331,7 +354,7 @@ export async function runPineStatic(opts: {
                     throw err;
                 });
             if (initCache) {
-                if (initCache.size > 128) initCache.clear();
+                pruneSecInitCache(initCache, now);
                 initCache.set(initKey, { fetchedAt: now, promise });
             }
             return promise;
@@ -654,7 +677,14 @@ export function makeLiveProvider(
     // Per-worker (when shared) or per-session secondary cache/throttle: prevents
     // `PineTS.updateTail()` from re-fetching unchanged Daily/Weekly/Monthly settlement
     // bars or hammering intraday HTF/LTF histories across multiple indicators.
-    const secTailState = secCache?.tail ?? new Map<string, { lastFetchMs: number; lastSig: string; inflight?: Promise<Array<Record<string, number>>> }>();
+    const secTailState = secCache?.tail ?? new Map<string, {
+        lastFetchMs: number;
+        lastSig: string;
+        rev: number;
+        lastTail: Array<Record<string, number>>;
+        inflight?: Promise<Array<Record<string, number>>>;
+    }>();
+    const secTailDeliveredRev = new Map<string, number>();
     const secInitCache = secCache?.init ?? new Map<string, { fetchedAt: number; promise: Promise<Array<Record<string, number>>> }>();
     const effectiveSession = (bars: OHLCV[], tailBars: OHLCV[] | null, market: ExecutionMarket): 'regular' | 'extended' | 'all' | undefined => {
         const declared = marketSession(market);
@@ -686,11 +716,23 @@ export function makeLiveProvider(
                     const ttl = isCalendarTimeframe(tf) ? SECONDARY_CALENDAR_TAIL_TTL_MS : SECONDARY_INTRADAY_TAIL_TTL_MS;
                     let st = secTailState.get(secKey);
                     if (!st) {
-                        st = { lastFetchMs: 0, lastSig: '' };
+                        st = { lastFetchMs: 0, lastSig: '', rev: 0, lastTail: [] };
                         secTailState.set(secKey, st);
                     }
-                    if (st.inflight) return st.inflight;
+                    const filterFrom = (rows: Array<Record<string, number>>) =>
+                        rows.length === 0 ? rows : rows.filter((k) => typeof k.openTime === 'number' && k.openTime >= sDate);
+                    if (st.inflight) {
+                        return st.inflight.then((rows) => {
+                            secTailDeliveredRev.set(secKey, st!.rev);
+                            return filterFrom(rows);
+                        });
+                    }
                     if (st.lastFetchMs > 0 && now - st.lastFetchMs < ttl) {
+                        const seenRev = secTailDeliveredRev.get(secKey) ?? 0;
+                        if (st.rev > seenRev && st.lastTail.length > 0) {
+                            secTailDeliveredRev.set(secKey, st.rev);
+                            return filterFrom(st.lastTail);
+                        }
                         return [];
                     }
                     const run = (async () => {
@@ -698,12 +740,18 @@ export function makeLiveProvider(
                             const klines = await secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker), session);
                             st!.lastFetchMs = Date.now();
                             if (klines.length === 0) return [];
-                            const tailOnly = klines.filter((k) => typeof k.openTime === 'number' && k.openTime >= sDate);
+                            const tailOnly = filterFrom(klines);
                             const last = tailOnly[tailOnly.length - 1];
                             if (!last) return [];
                             const sig = `${tailOnly.length}|${last.openTime}|${last.open}|${last.high}|${last.low}|${last.close}|${last.volume ?? 0}`;
-                            if (sig === st!.lastSig) return [];
+                            if (sig === st!.lastSig) {
+                                secTailDeliveredRev.set(secKey, st!.rev);
+                                return [];
+                            }
                             st!.lastSig = sig;
+                            st!.rev += 1;
+                            st!.lastTail = tailOnly;
+                            secTailDeliveredRev.set(secKey, st!.rev);
                             return tailOnly;
                         } finally {
                             st!.inflight = undefined;
@@ -724,19 +772,17 @@ export function makeLiveProvider(
                         // Seed tail state so a calendar HTF series doesn't immediately re-poll 1s later.
                         const last = klines[klines.length - 1];
                         const sig = last ? `1|${last.openTime}|${last.open}|${last.high}|${last.low}|${last.close}|${last.volume ?? 0}` : '';
-                        secTailState.set(secKey, { lastFetchMs: Date.now(), lastSig: sig });
+                        const prev = secTailState.get(secKey);
+                        const nextRev = prev?.rev ?? 0;
+                        secTailState.set(secKey, { lastFetchMs: Date.now(), lastSig: sig, rev: nextRev, lastTail: [] });
+                        secTailDeliveredRev.set(secKey, nextRev);
                         return klines;
                     })
                     .catch((err) => {
                         secInitCache.delete(initKey);
                         throw err;
                     });
-                if (secInitCache.size >= 64) {
-                    for (const [k, entry] of secInitCache) {
-                        if (now - entry.fetchedAt >= SECONDARY_INIT_COALESCE_TTL_MS) secInitCache.delete(k);
-                    }
-                    if (secInitCache.size >= 128) secInitCache.clear();
-                }
+                pruneSecInitCache(secInitCache, now);
                 secInitCache.set(initKey, { fetchedAt: now, promise: initPromise });
                 return initPromise;
             }

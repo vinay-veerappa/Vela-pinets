@@ -1069,10 +1069,17 @@ export class LiveModelPatcher {
 
 /**
  * Apply an incremental {@link ModelDelta} onto a cached {@link IndicatorModel} on the main
- * thread. Returns a fresh shallow-cloned model with only the changed tail arrays spliced,
- * keeping O(1) object allocations per tick while preserving immutability guarantees.
+ * thread. Returns a fresh shallow-cloned outer model so downstream identity checks observe
+ * the update. When `options.inPlace` is true (used by `PineWorkerEngine` which owns its
+ * cached model), tail arrays are truncated and appended in place in O(delta) instead of
+ * copying O(N) prefixes on every live tick.
  */
-export function applyModelDelta(base: IndicatorModel, delta: ModelDelta): IndicatorModel {
+export function applyModelDelta(
+    base: IndicatorModel,
+    delta: ModelDelta,
+    options?: { inPlace?: boolean },
+): IndicatorModel {
+    const inPlace = options?.inPlace === true;
     const next: IndicatorModel = { ...base };
 
     if (delta.series && delta.series.length > 0) {
@@ -1081,15 +1088,32 @@ export function applyModelDelta(base: IndicatorModel, delta: ModelDelta): Indica
             const cur = series[sd.seriesIdx];
             if (!cur) continue;
             if (sd.kind === 'points' && 'points' in cur) {
-                const pts = cur.points.slice(0, sd.fromIndex);
+                let pts: typeof cur.points;
+                if (inPlace) {
+                    pts = cur.points;
+                    if (sd.fromIndex < pts.length) pts.length = sd.fromIndex;
+                } else {
+                    pts = cur.points.slice(0, sd.fromIndex);
+                }
                 for (let i = 0; i < sd.points.length; i += 1) pts.push(sd.points[i]!);
                 series[sd.seriesIdx] = { ...cur, points: pts };
             } else if (sd.kind === 'bars' && 'bars' in cur) {
-                const bars = cur.bars.slice(0, sd.fromIndex);
+                let bars: typeof cur.bars;
+                if (inPlace) {
+                    bars = cur.bars;
+                    if (sd.fromIndex < bars.length) bars.length = sd.fromIndex;
+                } else {
+                    bars = cur.bars.slice(0, sd.fromIndex);
+                }
                 for (let i = 0; i < sd.bars.length; i += 1) bars.push(sd.bars[i]!);
                 let barColors = cur.barColors;
                 if (sd.barColors && sd.barColorsFromIndex !== undefined && Array.isArray(cur.barColors)) {
-                    barColors = cur.barColors.slice(0, sd.barColorsFromIndex);
+                    if (inPlace) {
+                        barColors = cur.barColors;
+                        if (sd.barColorsFromIndex < barColors.length) barColors.length = sd.barColorsFromIndex;
+                    } else {
+                        barColors = cur.barColors.slice(0, sd.barColorsFromIndex);
+                    }
                     for (let i = 0; i < sd.barColors.length; i += 1) barColors.push(sd.barColors[i]!);
                 }
                 series[sd.seriesIdx] = { ...cur, bars, ...(barColors ? { barColors } : {}) };
@@ -1105,12 +1129,24 @@ export function applyModelDelta(base: IndicatorModel, delta: ModelDelta): Indica
             if (!cur) continue;
             const copy = { ...cur };
             if (fd.colors && fd.colorsFromIndex !== undefined && Array.isArray(cur.colors)) {
-                const colors = cur.colors.slice(0, fd.colorsFromIndex);
+                let colors: typeof cur.colors;
+                if (inPlace) {
+                    colors = cur.colors;
+                    if (fd.colorsFromIndex < colors.length) colors.length = fd.colorsFromIndex;
+                } else {
+                    colors = cur.colors.slice(0, fd.colorsFromIndex);
+                }
                 for (let i = 0; i < fd.colors.length; i += 1) colors.push(fd.colors[i]!);
                 copy.colors = colors;
             }
             if (fd.gradient && fd.gradientFromIndex !== undefined && Array.isArray(cur.gradient)) {
-                const gradient = cur.gradient.slice(0, fd.gradientFromIndex);
+                let gradient: typeof cur.gradient;
+                if (inPlace) {
+                    gradient = cur.gradient;
+                    if (fd.gradientFromIndex < gradient.length) gradient.length = fd.gradientFromIndex;
+                } else {
+                    gradient = cur.gradient.slice(0, fd.gradientFromIndex);
+                }
                 for (let i = 0; i < fd.gradient.length; i += 1) gradient.push(fd.gradient[i]!);
                 copy.gradient = gradient;
             }
@@ -1123,7 +1159,13 @@ export function applyModelDelta(base: IndicatorModel, delta: ModelDelta): Indica
         const prev = base.barColors ?? [];
         let cut = prev.length;
         while (cut > 0 && prev[cut - 1]!.time >= delta.barColors.fromTime) cut -= 1;
-        const merged = prev.slice(0, cut);
+        let merged: typeof prev;
+        if (inPlace && base.barColors) {
+            merged = base.barColors;
+            merged.length = cut;
+        } else {
+            merged = prev.slice(0, cut);
+        }
         for (let i = 0; i < delta.barColors.entries.length; i += 1) merged.push(delta.barColors.entries[i]!);
         next.barColors = merged.length > 0 ? merged : undefined;
     }

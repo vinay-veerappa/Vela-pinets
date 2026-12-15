@@ -366,6 +366,7 @@ export class PineWorkerEngine implements ScriptingEngine {
             while (start > 0 && bars[start - 1]!.time >= s.lastSentTime) start -= 1;
             const tail = bars.slice(start);
             this.postTo(s.worker, { kind: 'bars', sessionId, bars: tail });
+            if (s.firstSentTime === 0) s.firstSentTime = bars[0]!.time;
             s.lastSentTime = tail[tail.length - 1]!.time;
             return;
         }
@@ -381,6 +382,7 @@ export class PineWorkerEngine implements ScriptingEngine {
                 return;
             }
         }
+        s.dirtyBars = false;
         this.clearStaticThrottle(s);
         this.postRun(s, { kind: 'notifyBars', sessionId, bars: this.barsOf(s.req) });
     }
@@ -558,7 +560,7 @@ export class PineWorkerEngine implements ScriptingEngine {
             case 'modelDelta': {
                 const entry = this.sessions.get(msg.sessionId);
                 if (!entry || !entry.lastModel) return;
-                const patched = applyModelDelta(entry.lastModel, msg.delta);
+                const patched = applyModelDelta(entry.lastModel, msg.delta, { inPlace: true });
                 entry.lastModel = patched;
                 entry.handlers.onModel(patched);
                 return;
