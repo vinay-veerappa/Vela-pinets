@@ -77,6 +77,12 @@ export interface PineWorkerOptions {
      * when the tab becomes visible again. Set to `0` to disable hidden-tab throttling.
      */
     hiddenBarThrottleMs?: number;
+    /**
+     * Minimum cooldown (ms) between static-mode tick re-runs (`notifyBars()` without
+     * `'complete'`). Trailing-edge coalesced so viewport-dependent static scripts cannot
+     * monopolize worker CPU at 100% under 1 Hz live ticks. Defaults to `0` (disabled).
+     */
+    staticBarThrottleMs?: number;
     /** Override visibility check (tests inject a fake; defaults to `document.hidden`). */
     isDocumentHidden?: () => boolean;
 }
@@ -131,6 +137,10 @@ interface SessionEntry {
     hiddenDirty: boolean;
     /** Timestamp (ms) of the last tick flush sent while the tab was hidden. */
     lastHiddenFlushMs: number;
+    /** STATIC only: timestamp (ms) when the last static run finished (drives `staticBarThrottleMs`). */
+    lastStaticFinishMs: number;
+    /** STATIC only: trailing-edge cooldown timer waiting to flush `dirtyBars`. */
+    staticThrottleTimer: ReturnType<typeof setTimeout> | null;
     /** The session's link to the engine's footprint source: a change there re-runs the session. */
     footprints?: FootprintWatch;
 }
@@ -158,6 +168,7 @@ export class PineWorkerEngine implements ScriptingEngine {
     private readonly poolSize: number;
     private readonly progressiveTailBars: number;
     private readonly hiddenBarThrottleMs: number;
+    private readonly staticBarThrottleMs: number;
     private readonly isDocumentHidden: () => boolean;
     private readonly onVisibilityChange: (() => void) | null;
     private readonly defaultProps: Record<string, InputValue> | undefined;
@@ -175,6 +186,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.poolSize = Math.max(1, Math.floor(opts.poolSize ?? defaultPoolSize()));
         this.progressiveTailBars = opts.progressiveTailBars === undefined ? DEFAULT_PROGRESSIVE_TAIL_BARS : Math.max(0, Math.floor(opts.progressiveTailBars));
         this.hiddenBarThrottleMs = opts.hiddenBarThrottleMs === undefined ? DEFAULT_HIDDEN_BAR_THROTTLE_MS : Math.max(0, Math.floor(opts.hiddenBarThrottleMs));
+        this.staticBarThrottleMs = opts.staticBarThrottleMs === undefined ? 0 : Math.max(0, Math.floor(opts.staticBarThrottleMs));
         this.isDocumentHidden =
             opts.isDocumentHidden ??
             (() => typeof document !== 'undefined' && document.hidden === true);
@@ -227,6 +239,8 @@ export class PineWorkerEngine implements ScriptingEngine {
             lastModel: null,
             hiddenDirty: false,
             lastHiddenFlushMs: 0,
+            lastStaticFinishMs: 0,
+            staticThrottleTimer: null,
         };
         // More footprint history re-runs the session the way a completed backfill does: a
         // fresh full snapshot, coalesced behind a static run in flight, a restarted stream.
@@ -258,6 +272,10 @@ export class PineWorkerEngine implements ScriptingEngine {
                     this.postTo(entry.worker, { kind: 'getContext', sessionId, reqId, select });
                 }),
             stop: () => {
+                if (entry.staticThrottleTimer !== null) {
+                    clearTimeout(entry.staticThrottleTimer);
+                    entry.staticThrottleTimer = null;
+                }
                 this.postTo(entry.worker, { kind: 'stop', sessionId });
                 entry.footprints?.stop();
                 entry.slot.sessions.delete(sessionId);
@@ -345,11 +363,38 @@ export class PineWorkerEngine implements ScriptingEngine {
             s.dirtyBars = true;
             return;
         }
+        if (reason === undefined && this.staticBarThrottleMs > 0 && s.lastStaticFinishMs > 0) {
+            const remaining = this.staticBarThrottleMs - (Date.now() - s.lastStaticFinishMs);
+            if (remaining > 0) {
+                s.dirtyBars = true;
+                this.scheduleStaticFlush(sessionId, s, remaining);
+                return;
+            }
+        }
+        this.clearStaticThrottle(s);
         this.postRun(s, { kind: 'notifyBars', sessionId, bars: this.barsOf(s.req) });
+    }
+
+    private clearStaticThrottle(s: SessionEntry): void {
+        if (s.staticThrottleTimer !== null) {
+            clearTimeout(s.staticThrottleTimer);
+            s.staticThrottleTimer = null;
+        }
+    }
+
+    private scheduleStaticFlush(sessionId: number, s: SessionEntry, delayMs: number): void {
+        if (s.staticThrottleTimer !== null) return;
+        s.staticThrottleTimer = setTimeout(() => {
+            s.staticThrottleTimer = null;
+            if (!this.sessions.has(sessionId) || s.pendingRuns > 0 || !s.dirtyBars) return;
+            s.dirtyBars = false;
+            this.postRun(s, { kind: 'notifyBars', sessionId, bars: this.barsOf(s.req) });
+        }, Math.max(1, delayMs));
     }
 
     /** Post a message that triggers exactly one worker run (acked by one `done`/`error`). */
     private postRun(entry: SessionEntry, msg: MainToWorker): void {
+        this.clearStaticThrottle(entry);
         entry.pendingRuns += 1;
         this.postTo(entry.worker, msg);
     }
@@ -359,9 +404,16 @@ export class PineWorkerEngine implements ScriptingEngine {
         const s = this.sessions.get(sessionId);
         if (!s || s.mode === 'live') return; // a live stream's 'error' is not a run ack
         s.pendingRuns = Math.max(0, s.pendingRuns - 1);
-        if (s.pendingRuns === 0 && s.dirtyBars) {
-            s.dirtyBars = false;
-            this.postRun(s, { kind: 'notifyBars', sessionId, bars: this.barsOf(s.req) });
+        if (s.pendingRuns === 0) {
+            s.lastStaticFinishMs = Date.now();
+            if (s.dirtyBars) {
+                if (this.staticBarThrottleMs > 0) {
+                    this.scheduleStaticFlush(sessionId, s, this.staticBarThrottleMs);
+                } else {
+                    s.dirtyBars = false;
+                    this.postRun(s, { kind: 'notifyBars', sessionId, bars: this.barsOf(s.req) });
+                }
+            }
         }
     }
 
@@ -386,6 +438,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         for (const w of unique) w.terminate();
         this.prepWorker = null;
         this.execWorkers.length = 0;
+        for (const s of this.sessions.values()) this.clearStaticThrottle(s);
         this.sessions.clear();
         for (const p of this.prepares.values()) p.reject(new Error('PineWorkerEngine terminated'));
         this.prepares.clear();

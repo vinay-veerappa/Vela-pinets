@@ -62,6 +62,19 @@ export default defineConfig([
         external: ['pinets', '@luxalgo/vela', /^@luxalgo\/vela\//],
         esbuildPlugins: [inlineWorker()],
     },
+    // Worker-only subpath (`@luxalgo/vela-pinets/worker`) — exports PineWorkerEngine
+    // without importing `pinets` on the main thread (the worker already inlines it).
+    {
+        name: 'lib-worker',
+        entry: { worker: 'src/worker-entry.ts' },
+        format: ['esm', 'cjs'],
+        dts: true,
+        sourcemap: false,
+        clean: false,
+        treeshake: true,
+        external: ['pinets', '@luxalgo/vela', /^@luxalgo\/vela\//],
+        esbuildPlugins: [inlineWorker()],
+    },
     // Browser globals — `window.VelaPinets`, pinets + the inlined worker bundled, in the
     // same dev/prod pair as Vela: `vela-pinets.global.js` readable, `.global.min.js` for CDN.
     {

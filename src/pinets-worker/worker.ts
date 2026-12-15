@@ -221,6 +221,7 @@ function openFullLiveStream(s: Session): void {
         signal,
         eventDriven: true,
         onModel: (model) => {
+            s.hasCompletedFullRun = true;
             if (!s.stopped) post({ kind: 'model', sessionId: s.id, model });
         },
         onDelta: (delta) => {

@@ -731,6 +731,12 @@ export function makeLiveProvider(
                         secInitCache.delete(initKey);
                         throw err;
                     });
+                if (secInitCache.size >= 64) {
+                    for (const [k, entry] of secInitCache) {
+                        if (now - entry.fetchedAt >= SECONDARY_INIT_COALESCE_TTL_MS) secInitCache.delete(k);
+                    }
+                    if (secInitCache.size >= 128) secInitCache.clear();
+                }
                 secInitCache.set(initKey, { fetchedAt: now, promise: initPromise });
                 return initPromise;
             }

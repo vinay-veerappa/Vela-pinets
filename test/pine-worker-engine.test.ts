@@ -477,4 +477,29 @@ describe('PineWorkerEngine (proxy)', () => {
         expect(countBarsMsgs()).toBe(1);
         expect(fake.last('bars')!.bars.map((b) => b.time)).toEqual([30, 40]);
     });
+
+    it('throttles static tick re-runs with trailing-edge staticBarThrottleMs cooldown', async () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake, staticBarThrottleMs: 40 });
+        const session = engine.execute(makeReq(), { onModel: () => {} });
+        const sid = fake.last('execute')!.sessionId;
+        const notifies = (): number => fake.posted.filter((m) => m.kind === 'notifyBars').length;
+
+        // Tick arrives while execute is running → marked dirty, NOT posted immediately on done.
+        session.notifyBars();
+        fake.reply({ kind: 'done', sessionId: sid });
+        expect(notifies()).toBe(0);
+
+        // Wait past cooldown → trailing-edge flush fires once.
+        await new Promise((r) => setTimeout(r, 60));
+        expect(notifies()).toBe(1);
+        fake.reply({ kind: 'done', sessionId: sid });
+
+        // Immediate tick right after finish waits for cooldown; 'complete' bypasses it.
+        session.notifyBars();
+        expect(notifies()).toBe(1);
+        session.notifyBars('complete');
+        expect(notifies()).toBe(2);
+        engine.terminate();
+    });
 });
