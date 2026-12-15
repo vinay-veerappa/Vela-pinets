@@ -18,6 +18,7 @@ import { mapProps, applyProps } from './propsMeta';
 import { ensurePineTablePatch } from './tablePatch';
 import { ensurePineMarkerPatch } from './markerPatch';
 import { footprintSurface, type FootprintSource, type FootprintSurface } from './footprints';
+import { LiveModelPatcher, type ModelDelta } from './livePatch';
 
 /**
  * The transport-agnostic PineTS runtime: parse a script, run it once over bars,
@@ -744,6 +745,9 @@ export function openLiveStream(opts: {
     footprints?: FootprintSource;
     visibleRange?: VisibleBarRange;
     onModel(model: IndicatorModel): void;
+    /** Optional incremental delta receiver: when supplied, steady-state live ticks send
+     *  compact tail deltas instead of full IndicatorModels (and suppress no-op ticks). */
+    onDelta?(delta: ModelDelta): void;
     onAlert?(alert: EngineAlert): void;
     onWarning?(warning: EngineWarning): void;
     onError?(error: Error): void;
@@ -770,6 +774,9 @@ export function openLiveStream(opts: {
     };
     let stopped = false;
     let lastCtx: unknown = null;
+    const patcher = new LiveModelPatcher();
+    const buildFull = (c: unknown): IndicatorModel =>
+        pineCtxToModel(c, opts.token.instanceId, opts.prepared, opts.inputs, opts.props ?? {}, anchorTime);
     evt.on('data', (ctx) => {
         if (stopped) return;
         lastCtx = ctx;
@@ -778,7 +785,14 @@ export function openLiveStream(opts: {
         // (same rule as runPineStatic's null model).
         if (!declarationExecuted(ctx)) return;
         try {
-            opts.onModel(pineCtxToModel(ctx, opts.token.instanceId, opts.prepared, opts.inputs, opts.props ?? {}, anchorTime));
+            if (opts.onDelta) {
+                const outcome = patcher.process(ctx, opts.token.instanceId, buildFull);
+                if (outcome.kind === 'full') opts.onModel(outcome.model);
+                else if (outcome.kind === 'delta') opts.onDelta(outcome.delta);
+            } else {
+                const model = patcher.processAsModel(ctx, opts.token.instanceId, buildFull);
+                if (model) opts.onModel(model);
+            }
         } catch (err) {
             opts.onError?.(err instanceof Error ? err : new Error(String(err)));
         }

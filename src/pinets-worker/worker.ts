@@ -190,6 +190,9 @@ function openFullLiveStream(s: Session): void {
         onModel: (model) => {
             if (!s.stopped) post({ kind: 'model', sessionId: s.id, model });
         },
+        onDelta: (delta) => {
+            if (!s.stopped) post({ kind: 'modelDelta', sessionId: s.id, delta });
+        },
         onAlert: (alert) => {
             if (!s.stopped) post({ kind: 'alert', sessionId: s.id, alert });
         },

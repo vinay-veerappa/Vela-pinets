@@ -6,6 +6,7 @@ import type { PreparedScript, ExecutionMarket, VisibleBarRange, EngineAlert, Eng
 import type { PineLibraryImport, PropsFilter } from '../pinets/runtime';
 import type { FootprintBar, FootprintRange } from '../pinets/footprints';
 import type { SeriesRefusal } from '../pinets/refusals';
+import type { ModelDelta } from '../pinets/livePatch';
 
 /**
  * The message protocol between `PineWorkerEngine` (main thread) and `worker.ts`
@@ -77,6 +78,7 @@ export type MainToWorker =
 export type WorkerToMain =
     | { kind: 'prepared'; reqId: number; prepared?: PreparedScript; error?: string }
     | { kind: 'model'; sessionId: number; model: IndicatorModel }
+    | { kind: 'modelDelta'; sessionId: number; delta: ModelDelta }
     | { kind: 'alert'; sessionId: number; alert: EngineAlert }
     | { kind: 'warning'; sessionId: number; warning: EngineWarning }
     /** `refusal`: the script stopped on a source's permanent refusal — rebuilt as the same error on the main thread. */

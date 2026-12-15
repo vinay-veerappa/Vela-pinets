@@ -14,6 +14,8 @@ import type { MainToWorker, WorkerToMain, WorkerLike } from './protocol';
 import type { PineLibraryImport, PineLibraryResolver, PropsFilter } from '../pinets/runtime';
 import { watchFootprints, type FootprintRange, type FootprintSource, type FootprintWatch } from '../pinets/footprints';
 import { isSeriesRefusal, refusalError, refusalFields } from '../pinets/refusals';
+import { applyModelDelta } from '../pinets/livePatch';
+import type { IndicatorModel } from '@luxalgo/vela/plugin';
 import workerCode from 'inline-worker:./worker.ts';
 
 export interface PineWorkerOptions {
@@ -69,9 +71,18 @@ export interface PineWorkerOptions {
      * in <500ms while full history finishes in the background. Set to `0` to disable.
      */
     progressiveTailBars?: number;
+    /**
+     * Minimum interval (ms) between live tick bar flushes to workers while the browser tab
+     * is hidden (`document.hidden === true`). Defaults to `15000` (15 s); flushed immediately
+     * when the tab becomes visible again. Set to `0` to disable hidden-tab throttling.
+     */
+    hiddenBarThrottleMs?: number;
+    /** Override visibility check (tests inject a fake; defaults to `document.hidden`). */
+    isDocumentHidden?: () => boolean;
 }
 
 const DEFAULT_PROGRESSIVE_TAIL_BARS = 1500;
+const DEFAULT_HIDDEN_BAR_THROTTLE_MS = 15_000;
 
 function defaultPoolSize(): number {
     const cores = typeof globalThis !== 'undefined' && typeof (globalThis as { navigator?: { hardwareConcurrency?: number } }).navigator?.hardwareConcurrency === 'number'
@@ -114,6 +125,12 @@ interface SessionEntry {
     firstSentTime: number;
     /** LIVE only: newest bar time already shipped — a tick sends just the bars at/after it. */
     lastSentTime: number;
+    /** Cached full model on the main thread for applying incremental `modelDelta` patches. */
+    lastModel: IndicatorModel | null;
+    /** True when tick notifications arrived while the tab was hidden and are awaiting flush. */
+    hiddenDirty: boolean;
+    /** Timestamp (ms) of the last tick flush sent while the tab was hidden. */
+    lastHiddenFlushMs: number;
     /** The session's link to the engine's footprint source: a change there re-runs the session. */
     footprints?: FootprintWatch;
 }
@@ -140,6 +157,9 @@ export class PineWorkerEngine implements ScriptingEngine {
     private readonly spawn: () => WorkerLike;
     private readonly poolSize: number;
     private readonly progressiveTailBars: number;
+    private readonly hiddenBarThrottleMs: number;
+    private readonly isDocumentHidden: () => boolean;
+    private readonly onVisibilityChange: (() => void) | null;
     private readonly defaultProps: Record<string, InputValue> | undefined;
     private readonly propsVisibility: PropsFilter | undefined;
     private readonly footprints: FootprintSource | undefined;
@@ -154,6 +174,18 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.spawn = opts.createWorker ?? ((): WorkerLike => spawnWorker(opts.workerUrl));
         this.poolSize = Math.max(1, Math.floor(opts.poolSize ?? defaultPoolSize()));
         this.progressiveTailBars = opts.progressiveTailBars === undefined ? DEFAULT_PROGRESSIVE_TAIL_BARS : Math.max(0, Math.floor(opts.progressiveTailBars));
+        this.hiddenBarThrottleMs = opts.hiddenBarThrottleMs === undefined ? DEFAULT_HIDDEN_BAR_THROTTLE_MS : Math.max(0, Math.floor(opts.hiddenBarThrottleMs));
+        this.isDocumentHidden =
+            opts.isDocumentHidden ??
+            (() => typeof document !== 'undefined' && document.hidden === true);
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            this.onVisibilityChange = () => {
+                if (!this.isDocumentHidden()) this.flushHiddenSessions();
+            };
+            document.addEventListener('visibilitychange', this.onVisibilityChange);
+        } else {
+            this.onVisibilityChange = null;
+        }
         this.defaultProps = opts.defaultProps;
         this.propsVisibility = opts.props;
         this.footprints = opts.footprints;
@@ -192,6 +224,9 @@ export class PineWorkerEngine implements ScriptingEngine {
             dirtyBars: false,
             firstSentTime: bars[0]?.time ?? 0,
             lastSentTime: bars[bars.length - 1]?.time ?? 0,
+            lastModel: null,
+            hiddenDirty: false,
+            lastHiddenFlushMs: 0,
         };
         // More footprint history re-runs the session the way a completed backfill does: a
         // fresh full snapshot, coalesced behind a static run in flight, a restarted stream.
@@ -258,6 +293,21 @@ export class PineWorkerEngine implements ScriptingEngine {
         if (reason === 'backfill') return;
         const s = this.sessions.get(sessionId);
         if (!s) return;
+        // Throttle live tick forwarding while the browser tab is hidden so background tabs
+        // do not re-execute Pine every second. History completions ('complete') always flow
+        // immediately, and any deferred ticks flush immediately when the tab becomes visible.
+        if (reason === undefined && this.hiddenBarThrottleMs > 0 && this.isDocumentHidden()) {
+            const now = Date.now();
+            if (s.lastHiddenFlushMs === 0) s.lastHiddenFlushMs = now;
+            if (now - s.lastHiddenFlushMs < this.hiddenBarThrottleMs) {
+                s.hiddenDirty = true;
+                return;
+            }
+            s.lastHiddenFlushMs = now;
+            s.hiddenDirty = false;
+        } else {
+            s.hiddenDirty = false;
+        }
         if (s.mode === 'live') {
             const bars = this.barsOf(s.req);
             if (reason === 'complete') {
@@ -309,8 +359,21 @@ export class PineWorkerEngine implements ScriptingEngine {
         }
     }
 
+    /** Flush any bar ticks that were deferred while the tab was hidden. */
+    flushHiddenSessions(): void {
+        for (const [sessionId, s] of this.sessions) {
+            if (!s.hiddenDirty) continue;
+            s.hiddenDirty = false;
+            s.lastHiddenFlushMs = 0;
+            this.notifyBars(sessionId);
+        }
+    }
+
     /** Terminate all workers (prepare worker + execution pool). */
     terminate(): void {
+        if (this.onVisibilityChange && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', this.onVisibilityChange);
+        }
         const unique = new Set<WorkerLike>();
         if (this.prepWorker) unique.add(this.prepWorker);
         for (const slot of this.execWorkers) unique.add(slot.worker);
@@ -381,10 +444,22 @@ export class PineWorkerEngine implements ScriptingEngine {
                 else if (msg.prepared) p.resolve(msg.prepared);
                 return;
             }
-            case 'model':
-                this.sessions.get(msg.sessionId)?.handlers.onModel(msg.model);
-                this.sessions.get(msg.sessionId)?.footprints?.runEnded(); // a live stream's first run is in
+            case 'model': {
+                const entry = this.sessions.get(msg.sessionId);
+                if (!entry) return;
+                entry.lastModel = msg.model;
+                entry.handlers.onModel(msg.model);
+                entry.footprints?.runEnded(); // a live stream's first run is in
                 return;
+            }
+            case 'modelDelta': {
+                const entry = this.sessions.get(msg.sessionId);
+                if (!entry || !entry.lastModel) return;
+                const patched = applyModelDelta(entry.lastModel, msg.delta);
+                entry.lastModel = patched;
+                entry.handlers.onModel(patched);
+                return;
+            }
             case 'alert':
                 this.sessions.get(msg.sessionId)?.handlers.onAlert?.(msg.alert);
                 return;

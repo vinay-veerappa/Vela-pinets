@@ -45,6 +45,19 @@ function asBool(value: unknown): boolean | undefined {
  * are no duplicates, so first-run / static output is untouched.
  */
 function dedupeByTime(data: PinePlotPoint[]): PinePlotPoint[] {
+    // Fast path: strictly increasing timestamps (0 allocations — 99.9% of live ticks
+    // since PineTS rolls back plot entries on forming-bar re-execution).
+    let prev = -Infinity;
+    let monotonic = true;
+    for (let i = 0; i < data.length; i += 1) {
+        const t = data[i]!.time;
+        if (t <= prev) {
+            monotonic = false;
+            break;
+        }
+        prev = t;
+    }
+    if (monotonic) return data;
     const lastIdx = new Map<number, number>();
     let hasDup = false;
     for (let i = 0; i < data.length; i += 1) {
