@@ -502,4 +502,27 @@ describe('PineWorkerEngine (proxy)', () => {
         expect(notifies()).toBe(2);
         engine.terminate();
     });
+
+    it('restarts live worker stream when host trims front bars (session bar ceiling)', () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake });
+        const bars = [bar(10), bar(20), bar(30), bar(40)];
+        const session = engine.execute(makeReq({ bars, getBars: () => bars, mode: 'live' }), { onModel: () => {} });
+
+        // Normal tick extends tail without restart.
+        bars.push(bar(50));
+        session.notifyBars();
+        let lastBarsMsg = fake.last('bars')!;
+        expect(lastBarsMsg.restart).toBeUndefined();
+        expect(lastBarsMsg.bars.map((b) => b.time)).toEqual([40, 50]);
+
+        // Host trims front (oldest bar moves from 10 → 20) → triggers clean restart over window.
+        bars.shift();
+        bars.push(bar(60));
+        session.notifyBars();
+        lastBarsMsg = fake.last('bars')!;
+        expect(lastBarsMsg.restart).toBe(true);
+        expect(lastBarsMsg.bars.map((b) => b.time)).toEqual([20, 30, 40, 50, 60]);
+        engine.terminate();
+    });
 });

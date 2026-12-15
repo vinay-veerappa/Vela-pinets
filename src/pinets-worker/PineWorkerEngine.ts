@@ -349,6 +349,16 @@ export class PineWorkerEngine implements ScriptingEngine {
                     return;
                 }
             }
+            // If the host trimmed older bars off the front (session bar ceiling), restart the
+            // live stream cleanly over the new window so worker bars & PineTS histories don't
+            // grow unbounded over multi-day sessions.
+            if (!s.deferred && bars.length > 0 && s.firstSentTime > 0 && bars[0]!.time > s.firstSentTime) {
+                this.postTo(s.worker, { kind: 'bars', sessionId, bars, restart: true });
+                s.firstSentTime = bars[0]!.time;
+                s.lastSentTime = bars[bars.length - 1]!.time;
+                s.footprints?.runStarted(true);
+                return;
+            }
             // A tick: ship only the bars at/after the last sent one (>= — the forming bar
             // keeps its open time across updates; a heal's whole range arrives the same way).
             if (bars.length === 0 || bars[bars.length - 1]!.time < s.lastSentTime) return;
