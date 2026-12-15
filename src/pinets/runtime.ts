@@ -593,10 +593,26 @@ export interface LiveProvider extends FootprintSurface {
  * `footprints` (optional) becomes the provider's `getFootprintData` surface — the
  * stream re-reads the forming bar's footprint whenever its OHLCV signature moves.
  */
+/** Calendar/HTF settlement timeframes whose bars do not change on intraday quote ticks. */
+function isCalendarTimeframe(tf: string | undefined): boolean {
+    if (!tf) return false;
+    return /^\d*[DWM]$/i.test(tf.trim());
+}
+
+/** Secondary `request.security()` tail refresh TTLs inside a live streaming session. */
+const SECONDARY_CALENDAR_TAIL_TTL_MS = 300_000;
+const SECONDARY_INTRADAY_TAIL_TTL_MS = 3_000;
+const SECONDARY_INIT_COALESCE_TTL_MS = 10_000;
+
 export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => ExecutionMarket, fetchSeries: FetchSeries | undefined, footprints?: FootprintSource): LiveProvider {
     let lastKey = '';
     let dirty = false;
     let inferredExtended: boolean | undefined;
+    // Per-secondary-series cache/throttle: prevents `PineTS.updateTail()` from re-fetching
+    // unchanged Daily/Weekly/Monthly settlement bars or hammering intraday HTF histories
+    // on every 1s quote tick across multiple `request.security()` call sites.
+    const secTailState = new Map<string, { lastFetchMs: number; lastSig: string; inflight?: Promise<Array<Record<string, number>>> }>();
+    const secInitCache = new Map<string, { fetchedAt: number; promise: Promise<Array<Record<string, number>>> }>();
     const effectiveSession = (bars: OHLCV[], tailBars: OHLCV[] | null, market: ExecutionMarket): 'regular' | 'extended' | 'all' | undefined => {
         const declared = marketSession(market);
         if (declared !== undefined) return declared;
@@ -618,7 +634,62 @@ export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => Execut
             // Secondary series (request.security HTF/LTF/cross-symbol) → cache-backed gateway.
             const market = getMarket();
             if (!isChartSeries(ticker, tf, market)) {
-                return secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker), marketSession(market));
+                const session = marketSession(market);
+                const secKey = `${ticker ?? ''}|${tf ?? ''}|${String(session ?? '')}`;
+                const now = Date.now();
+                // Live tail poll from PineTS._updateMarketData(): sDate set, eDate & limit omitted.
+                const isTailPoll = sDate != null && eDate == null && limit == null;
+                if (isTailPoll) {
+                    const ttl = isCalendarTimeframe(tf) ? SECONDARY_CALENDAR_TAIL_TTL_MS : SECONDARY_INTRADAY_TAIL_TTL_MS;
+                    let st = secTailState.get(secKey);
+                    if (!st) {
+                        st = { lastFetchMs: 0, lastSig: '' };
+                        secTailState.set(secKey, st);
+                    }
+                    if (st.inflight) return st.inflight;
+                    if (st.lastFetchMs > 0 && now - st.lastFetchMs < ttl) {
+                        return [];
+                    }
+                    const run = (async () => {
+                        try {
+                            const klines = await secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker), session);
+                            st!.lastFetchMs = Date.now();
+                            if (klines.length === 0) return [];
+                            const tailOnly = klines.filter((k) => typeof k.openTime === 'number' && k.openTime >= sDate);
+                            const last = tailOnly[tailOnly.length - 1];
+                            if (!last) return [];
+                            const sig = `${tailOnly.length}|${last.openTime}|${last.open}|${last.high}|${last.low}|${last.close}|${last.volume ?? 0}`;
+                            if (sig === st!.lastSig) return [];
+                            st!.lastSig = sig;
+                            return tailOnly;
+                        } finally {
+                            st!.inflight = undefined;
+                        }
+                    })();
+                    st.inflight = run;
+                    return run;
+                }
+                // Initial/historical secondary load: coalesce identical (symbol, tf, range) asks
+                // when one script has multiple `request.security()` calls on the same HTF series.
+                const initKey = `${secKey}|${limit ?? ''}|${sDate ?? ''}|${eDate ?? ''}`;
+                const cachedInit = secInitCache.get(initKey);
+                if (cachedInit && now - cachedInit.fetchedAt < SECONDARY_INIT_COALESCE_TTL_MS) {
+                    return cachedInit.promise;
+                }
+                const initPromise = secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker), session)
+                    .then((klines) => {
+                        // Seed tail state so a calendar HTF series doesn't immediately re-poll 1s later.
+                        const last = klines[klines.length - 1];
+                        const sig = last ? `1|${last.openTime}|${last.open}|${last.high}|${last.low}|${last.close}|${last.volume ?? 0}` : '';
+                        secTailState.set(secKey, { lastFetchMs: Date.now(), lastSig: sig });
+                        return klines;
+                    })
+                    .catch((err) => {
+                        secInitCache.delete(initKey);
+                        throw err;
+                    });
+                secInitCache.set(initKey, { fetchedAt: now, promise: initPromise });
+                return initPromise;
             }
             const bars = getBars();
             // Initial load (no sDate): full history.

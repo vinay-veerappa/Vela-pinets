@@ -128,4 +128,37 @@ describe('makeLiveProvider (streaming provider contract)', () => {
         expect(fpTo).toBe(nyT(12, 16, 30));
         expect(nonTailReads).toBe(0);
     });
+
+    it('throttles secondary request.security tail polls and short-circuits settlement D/W/M tail polls', async () => {
+        const bars = [bar(0), bar(1)];
+        let secCalls = 0;
+        const p = makeLiveProvider(
+            () => bars,
+            () => MARKET,
+            async () => {
+                secCalls += 1;
+                return [bar(5, 200)];
+            },
+        );
+        const sDate = bar(5).time;
+
+        // Initial Daily request.security fetch (with eDate) hits gateway once; identical concurrent/repeat coalesces.
+        const init1 = await p.getMarketData('/MNQ', 'D', undefined, bar(0).time, bar(5).time);
+        const init2 = await p.getMarketData('/MNQ', 'D', undefined, bar(0).time, bar(5).time);
+        expect(init1).toHaveLength(1);
+        expect(init2).toHaveLength(1);
+        expect(secCalls).toBe(1);
+
+        // Subsequent live updateTail poll (sDate set, eDate & limit omitted) on D returns [] without network.
+        expect(await p.getMarketData('/MNQ', 'D', undefined, sDate)).toEqual([]);
+        expect(await p.getMarketData('/MNQ', 'D', undefined, sDate)).toEqual([]);
+        expect(secCalls).toBe(1);
+
+        // Intraday secondary tail poll fetches once, then throttles repeat polls within TTL.
+        const firstIntraday = await p.getMarketData('/ES', '5', undefined, sDate);
+        expect(firstIntraday).toHaveLength(1);
+        expect(secCalls).toBe(2);
+        expect(await p.getMarketData('/ES', '5', undefined, sDate)).toEqual([]);
+        expect(secCalls).toBe(2);
+    });
 });
