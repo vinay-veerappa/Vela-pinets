@@ -250,6 +250,9 @@ export function normalizeInputOverrides(inputs: Record<string, InputValue>, sche
     return out ?? inputs;
 }
 
+const GLOBAL_INDICATOR_CACHE = new Map<string, InstanceType<typeof Indicator>>();
+const MAX_GLOBAL_INDICATOR_CACHE = 64;
+
 /**
  * A fresh Indicator per (input, prop)-set: PineTS bakes input overrides at construction
  * and prop overrides via `.prop` writes, so reuse the last instance when both bags are
@@ -264,13 +267,29 @@ export function indicatorFor(
 ): InstanceType<typeof Indicator> {
     const effectiveInputs = normalizeInputOverrides(inputs, inputSchemas);
     const key = JSON.stringify([effectiveInputs, props]);
-    if (cache.lastKey !== key || !cache.lastInd) {
-        const ind = new Indicator(source, effectiveInputs);
-        applyProps(ind, props);
-        cache.lastInd = ind;
-        cache.lastKey = key;
+    const globalKey = `${source}\0${key}`;
+    if (cache.lastKey === key && cache.lastInd) {
+        return cache.lastInd;
     }
-    return cache.lastInd;
+    const cached = GLOBAL_INDICATOR_CACHE.get(globalKey);
+    if (cached) {
+        // refresh LRU order
+        GLOBAL_INDICATOR_CACHE.delete(globalKey);
+        GLOBAL_INDICATOR_CACHE.set(globalKey, cached);
+        cache.lastInd = cached;
+        cache.lastKey = key;
+        return cached;
+    }
+    const ind = new Indicator(source, effectiveInputs);
+    applyProps(ind, props);
+    if (GLOBAL_INDICATOR_CACHE.size >= MAX_GLOBAL_INDICATOR_CACHE) {
+        const oldestKey = GLOBAL_INDICATOR_CACHE.keys().next().value;
+        if (oldestKey !== undefined) GLOBAL_INDICATOR_CACHE.delete(oldestKey);
+    }
+    GLOBAL_INDICATOR_CACHE.set(globalKey, ind);
+    cache.lastInd = ind;
+    cache.lastKey = key;
+    return ind;
 }
 
 const HOST_PINE_BUDGET_OPTS = {
@@ -281,6 +300,8 @@ const HOST_PINE_BUDGET_OPTS = {
     maxProviderRawBars: 1_000_000,
     maxProviderCalls: 1_000_000,
 } as const;
+
+const STATIC_PINE_DEADLINE_MS = 15_000;
 
 /** Shared secondary-series cache reusable across all sessions inside one worker. */
 export interface SecondarySeriesCache {
@@ -364,6 +385,7 @@ export async function runPineStatic(opts: {
     };
     const pine = new PineTS(source as never, chartTickerOf(market), market.timeframe, klines.length, undefined, undefined, {
         ...HOST_PINE_BUDGET_OPTS,
+        deadline: Date.now() + STATIC_PINE_DEADLINE_MS,
         ...(signal ? { signal } : {}),
     });
     const libraries = (prepared.token as PineToken).libraries;
