@@ -228,15 +228,38 @@ const resolveImport: PineLibraryResolver = (path: string, info: PineLibraryImpor
     });
 
 /**
- * Enqueue a run on the session's FIFO chain instead of firing it loose. A run that awaits a
- * secondary fetch (request.security round-trips to the main thread) yields the event loop, so
- * two loose runs for the same session could complete OUT OF ORDER — the stale model would then
- * land last and overwrite the fresher one. Serializing per session makes the last-posted model
- * always the most recent. `runSession` never rejects (it posts `error` instead), so the chain
- * can't wedge.
+ * Enqueue a STATIC run on the worker-wide FIFO. Every session already shares this worker's
+ * single thread, so letting several static runs execute interleaved bought no parallelism —
+ * each one's wall-clock deadline (15 s, armed when its run begins) simply ticked while the
+ * other sessions held the CPU. A cold tab with a pack of heavy indicators could stretch a
+ * 2-second script past 15 s and report "Script execution deadline exceeded" for no reason.
+ * One at a time, each run gets the whole thread and its own fresh deadline; the last-posted
+ * model for a session is still the one that lands last (runs superseded while queued are
+ * skipped by their generation, instead of executing stale bars). `runSession` never rejects
+ * (it posts `error` instead), so the chain can't wedge.
  */
-function enqueueRun(s: Session): void {
-    s.chain = s.chain.then(() => runSession(s));
+let staticChain: Promise<void> = Promise.resolve();
+function enqueueRun(s: Session, gen: number = s.gen): void {
+    // Each posted run is owed exactly one `done`/`error` ack by the main thread's
+    // pending-run count, so a run skipped because it was superseded still acks.
+    const skip = () => {
+        if (!s.stopped) post({ kind: 'done', sessionId: s.id });
+    };
+    if (s.stopped) return;
+    if (s.gen !== gen) {
+        skip();
+        return;
+    }
+    staticChain = staticChain
+        .then(() => {
+            if (s.stopped) return;
+            if (s.gen !== gen) {
+                skip();
+                return;
+            }
+            return runSession(s);
+        })
+        .catch(() => {});
 }
 
 /** Reconcile one delta bar into a live session's local array (the applyBar pattern). */
