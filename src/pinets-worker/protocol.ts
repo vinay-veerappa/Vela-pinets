@@ -59,7 +59,7 @@ export type MainToWorker =
       }
     | { kind: 'update'; sessionId: number; inputs: Record<string, InputValue>; props?: Record<string, InputValue> }
     | { kind: 'setVisibleRange'; sessionId: number; range: VisibleBarRange }
-    | { kind: 'notifyBars'; sessionId: number; bars: OHLCV[] }
+    | { kind: 'notifyBars'; sessionId: number; bars: OHLCV[]; delta?: true }
     /**
      * LIVE sessions only — bar delta for the worker-local array the streaming
      * provider polls. Normally the TAIL (the forming bar + anything newer since

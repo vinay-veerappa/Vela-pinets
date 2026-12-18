@@ -317,13 +317,13 @@ export interface SecondarySeriesCache {
 
 const MAX_SEC_INIT_CACHE_ENTRIES = 32;
 
-function pruneSecInitCache(
+export function pruneSecInitCache(
     cache: Map<string, { fetchedAt: number; promise: Promise<Array<Record<string, number>>> }>,
     now: number,
 ): void {
     if (cache.size < 8) return;
     for (const [k, entry] of cache) {
-        if (now - entry.fetchedAt >= SECONDARY_INIT_COALESCE_TTL_MS) cache.delete(k);
+        if (now - entry.fetchedAt >= SECONDARY_CALENDAR_TAIL_TTL_MS) cache.delete(k);
     }
     while (cache.size >= MAX_SEC_INIT_CACHE_ENTRIES) {
         const oldestKey = cache.keys().next().value;
@@ -353,11 +353,13 @@ export async function runPineStatic(opts: {
     secCache?: SecondarySeriesCache;
     /** Optional abort signal to cancel an in-flight static run immediately on stop/supersede. */
     signal?: AbortSignal;
+    /** Optional pre-converted klines array (when the worker incrementally maintains klines across static ticks). */
+    precomputedKlines?: Array<Record<string, number>>;
 }): Promise<PineRunResult> {
-    const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints, secCache, signal } = opts;
+    const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints, secCache, signal, precomputedKlines } = opts;
     ensurePineTablePatch();
     ensurePineMarkerPatch();
-    const klines = toKlines(bars, market.timeframe, market.symbolInfo, Date.now(), marketSession(market));
+    const klines = precomputedKlines ?? toKlines(bars, market.timeframe, market.symbolInfo, Date.now(), marketSession(market));
     const initCache = secCache?.init;
     const source = {
         getMarketData: (sym?: string, tf?: string, limit?: number, sDate?: number, eDate?: number) => {
@@ -365,8 +367,9 @@ export async function runPineStatic(opts: {
             const session = marketSession(market);
             const initKey = `${sym ?? ''}|${tf ?? ''}|${String(session ?? '')}|${limit ?? ''}|${sDate ?? ''}|${eDate ?? ''}`;
             const now = Date.now();
+            const ttl = isCalendarTimeframe(tf) ? SECONDARY_CALENDAR_TAIL_TTL_MS : secondaryIntradayTailTtlMs(tf);
             const cached = initCache?.get(initKey);
-            if (cached && now - cached.fetchedAt < SECONDARY_INIT_COALESCE_TTL_MS) {
+            if (cached && now - cached.fetchedAt < ttl) {
                 return cached.promise;
             }
             const promise = secondaryKlines(fetchSeries, sym, tf, limit, sDate, eDate, syminfoForSymbol(market, sym), session)

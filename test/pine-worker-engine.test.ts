@@ -525,4 +525,61 @@ describe('PineWorkerEngine (proxy)', () => {
         expect(lastBarsMsg.bars.map((b) => b.time)).toEqual([20, 30, 40, 50, 60]);
         engine.terminate();
     });
+
+    it('isolates live and static sessions onto separate workers when poolSize >= 2', () => {
+        const spawned: FakeWorker[] = [];
+        const engine = new PineWorkerEngine({
+            poolSize: 2,
+            createWorker: () => {
+                const w = new FakeWorker();
+                spawned.push(w);
+                return w;
+            },
+        });
+        const live1 = engine.execute(makeReq({ mode: 'live' }), { onModel: () => {} });
+        const static1 = engine.execute(makeReq({ mode: 'static' }), { onModel: () => {} });
+        const live2 = engine.execute(makeReq({ mode: 'live' }), { onModel: () => {} });
+        const static2 = engine.execute(makeReq({ mode: 'static' }), { onModel: () => {} });
+        const live3 = engine.execute(makeReq({ mode: 'live' }), { onModel: () => {} });
+
+        expect(spawned).toHaveLength(2);
+        const liveWorker = spawned[0]!;
+        const staticWorker = spawned[1]!;
+        expect(liveWorker.posted.filter((m) => m.kind === 'execute' && m.mode === 'live')).toHaveLength(3);
+        expect(liveWorker.posted.filter((m) => m.kind === 'execute' && m.mode === 'static')).toHaveLength(0);
+        expect(staticWorker.posted.filter((m) => m.kind === 'execute' && m.mode === 'static')).toHaveLength(2);
+        expect(staticWorker.posted.filter((m) => m.kind === 'execute' && m.mode === 'live')).toHaveLength(0);
+
+        live1.stop();
+        live2.stop();
+        live3.stop();
+        static1.stop();
+        static2.stop();
+        engine.terminate();
+    });
+
+    it('ships compact tail deltas for static notifyBars on large histories (>64 bars)', () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake, poolSize: 1 });
+        const bars = Array.from({ length: 100 }, (_, i) => bar(1000 + i * 60_000));
+        const session = engine.execute(makeReq({ bars, getBars: () => bars, mode: 'static' }), { onModel: () => {} });
+        const sid = fake.last('execute')!.sessionId;
+        fake.reply({ kind: 'done', sessionId: sid });
+
+        // Forming bar update on 100-bar series → ships 1-bar delta instead of cloning all 100 bars.
+        bars[99] = { ...bars[99]!, close: 123 };
+        session.notifyBars();
+        const msg = fake.last('notifyBars')!;
+        expect(msg.delta).toBe(true);
+        expect(msg.bars).toHaveLength(1);
+        expect(msg.bars[0]!.close).toBe(123);
+
+        // Complete notification → ships full bars array without delta flag.
+        fake.reply({ kind: 'done', sessionId: sid });
+        session.notifyBars('complete');
+        const fullMsg = fake.last('notifyBars')!;
+        expect(fullMsg.delta).toBeUndefined();
+        expect(fullMsg.bars).toHaveLength(100);
+        engine.terminate();
+    });
 });

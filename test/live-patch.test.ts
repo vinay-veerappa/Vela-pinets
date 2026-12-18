@@ -10,6 +10,7 @@ function makeRawCtx(opts: {
     lines?: Array<Record<string, unknown>>;
     barColors?: Array<{ time: number; color?: string }>;
     showLast?: number;
+    offset?: number;
     trackprice?: boolean;
     extraPlot?: boolean;
 }) {
@@ -21,6 +22,7 @@ function makeRawCtx(opts: {
                 color: '#2962FF',
                 linewidth: 2,
                 ...(opts.showLast ? { show_last: opts.showLast } : {}),
+                ...(opts.offset ? { offset: opts.offset } : {}),
                 ...(opts.trackprice ? { trackprice: true } : {}),
             },
             data: opts.points.map((p) => ({
@@ -181,6 +183,36 @@ describe('LiveModelPatcher', () => {
             extraPlot: true,
         });
         expect(patcher.process(ctx5, 'inst-1', buildFull).kind).toBe('full');
+    });
+
+    it('emits incremental deltas for forming-bar ticks on offset != 0 plots (both +N and -N) and falls back on bar close', () => {
+        for (const offset of [5, -5]) {
+            const patcher = new LiveModelPatcher();
+            const pts = Array.from({ length: 40 }, (_, i) => ({ time: 1000 + i * 60_000, value: 100 + i }));
+            const ctx1 = makeRawCtx({ points: pts, offset });
+            const out1 = patcher.process(ctx1, 'inst-1', buildFull);
+            expect(out1.kind).toBe('full');
+            if (out1.kind !== 'full') throw new Error('expected full');
+            let current = out1.model;
+
+            // Identical forming bar → noop
+            expect(patcher.process(ctx1, 'inst-1', buildFull).kind).toBe('noop');
+
+            // Forming bar changes (same length) → compact delta matching full rebuild exactly
+            const pts2 = pts.slice();
+            pts2[pts2.length - 1] = { time: pts2[pts2.length - 1]!.time, value: 777.25 };
+            const ctx2 = makeRawCtx({ points: pts2, offset });
+            const out2 = patcher.process(ctx2, 'inst-1', buildFull);
+            expect(out2.kind).toBe('delta');
+            if (out2.kind !== 'delta') throw new Error('expected delta');
+            current = applyModelDelta(current, out2.delta);
+            expect(current).toEqual(buildFull(ctx2));
+
+            // Bar close (length changes) → falls back cleanly to full
+            const pts3 = [...pts2, { time: 1000 + 40 * 60_000, value: 780 }];
+            const ctx3 = makeRawCtx({ points: pts3, offset });
+            expect(patcher.process(ctx3, 'inst-1', buildFull).kind).toBe('full');
+        }
     });
 });
 

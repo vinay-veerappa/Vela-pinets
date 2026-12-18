@@ -4,6 +4,7 @@ import {
     runPineStatic,
     openLiveStream,
     createSecondarySeriesCache,
+    toKlines,
     type IndicatorCache,
     type PineLibraryImport,
     type PineLibraryResolver,
@@ -77,6 +78,53 @@ interface Session {
     stage2Timer: ReturnType<typeof setTimeout> | null;
     /** Active run/stream AbortController — aborted immediately on stop/update/restart. */
     abort: AbortController | null;
+    /** STATIC only: incrementally maintained klines cache avoiding full-history toKlines per tick. */
+    klines: Array<Record<string, number>> | null;
+    /** STATIC only: idle release timer for `lastCtx` (drops 45–140 MB raw contexts once idle). */
+    lastCtxTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const STATIC_LAST_CTX_TTL_MS = 30_000;
+const TICK_TF_RE = /^\d*\s*[tT]$/;
+
+function clearLastCtxTimer(s: Session): void {
+    if (s.lastCtxTimer !== null) {
+        clearTimeout(s.lastCtxTimer);
+        s.lastCtxTimer = null;
+    }
+}
+
+function scheduleLastCtxRelease(s: Session): void {
+    clearLastCtxTimer(s);
+    if (s.mode !== 'static' || s.lastCtx === null) return;
+    s.lastCtxTimer = setTimeout(() => {
+        s.lastCtxTimer = null;
+        if (!s.stopped && s.mode === 'static') s.lastCtx = null;
+    }, STATIC_LAST_CTX_TTL_MS);
+}
+
+function getOrBuildStaticKlines(s: Session): Array<Record<string, number>> {
+    if (s.klines && s.klines.length === s.bars.length) return s.klines;
+    const session = (s.market as { session?: unknown }).session;
+    s.klines = toKlines(s.bars, s.market.timeframe, s.market.symbolInfo, Date.now(), session);
+    return s.klines;
+}
+
+function applyStaticTailDelta(s: Session, tailBars: OHLCV[]): void {
+    const prevLen = s.bars.length;
+    for (const b of tailBars) applyWorkerBar(s, b);
+    if (!s.klines || s.klines.length !== prevLen || tailBars.length === 0 || TICK_TF_RE.test((s.market.timeframe ?? '').trim())) {
+        s.klines = null;
+        return;
+    }
+    const session = (s.market as { session?: unknown }).session;
+    const tailKlines = toKlines(tailBars, s.market.timeframe, s.market.symbolInfo, Date.now(), session);
+    for (const k of tailKlines) {
+        const last = s.klines[s.klines.length - 1];
+        if (last && k.openTime === last.openTime) s.klines[s.klines.length - 1] = k;
+        else if (!last || (k.openTime ?? 0) > (last.openTime ?? 0)) s.klines.push(k);
+    }
+    if (s.klines.length !== s.bars.length) s.klines = null;
 }
 
 const sharedSecCache = createSecondarySeriesCache();
@@ -345,6 +393,7 @@ async function runSession(s: Session): Promise<void> {
             footprints: s.footprints,
             secCache: sharedSecCache,
             signal,
+            precomputedKlines: getOrBuildStaticKlines(s),
         });
         if (s.stopped) return;
         if (s.gen !== gen) {
@@ -355,6 +404,7 @@ async function runSession(s: Session): Promise<void> {
         for (const a of outcome.alerts) post({ kind: 'alert', sessionId: s.id, alert: a });
         for (const w of outcome.warnings) post({ kind: 'warning', sessionId: s.id, warning: w });
         s.lastCtx = outcome.ctx;
+        scheduleLastCtxRelease(s);
         if (outcome.model) s.hasCompletedFullRun = true;
         // A null model = the run never executed (zero bars): post no model, but still
         // ack with 'done' so the main thread's pending-run bookkeeping balances.
@@ -402,6 +452,8 @@ ctx.addEventListener('message', (event) => {
                 gen: 0,
                 stage2Timer: null,
                 abort: null,
+                klines: null,
+                lastCtxTimer: null,
             };
             sessions.set(s.id, s);
             if (s.mode === 'live') {
@@ -449,7 +501,12 @@ ctx.addEventListener('message', (event) => {
         case 'notifyBars': {
             const s = sessions.get(msg.sessionId);
             if (!s || s.mode === 'live') return; // live bars travel via 'bars' deltas, never full snapshots
-            s.bars = msg.bars;
+            if (msg.delta) {
+                applyStaticTailDelta(s, msg.bars);
+            } else {
+                s.bars = msg.bars;
+                s.klines = null;
+            }
             s.deferred = false; // only 'complete'/tick notifications reach the worker — run now
             s.gen += 1;
             abortSessionWork(s);
@@ -484,10 +541,12 @@ ctx.addEventListener('message', (event) => {
                 s.stopped = true;
                 s.gen += 1;
                 clearStage2Timer(s);
+                clearLastCtxTimer(s);
                 abortSessionWork(s);
                 s.stream?.stop(); // null-safe: a deferred live session never started
                 s.stream = null;
                 s.lastCtx = null;
+                s.klines = null;
             }
             sessions.delete(msg.sessionId);
             return;

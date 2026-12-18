@@ -112,6 +112,8 @@ function spawnWorker(workerUrl?: string): WorkerLike {
 interface ExecWorkerSlot {
     worker: WorkerLike;
     sessions: Set<number>;
+    liveSessions: number;
+    staticSessions: number;
 }
 
 interface SessionEntry {
@@ -224,7 +226,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         const sessionId = ++this.sessionId;
         const mode: 'static' | 'live' = req.mode === 'live' ? 'live' : 'static';
         const bars = this.barsOf(req);
-        const slot = this.acquireExecSlot(sessionId);
+        const slot = this.acquireExecSlot(sessionId, mode);
         const entry: SessionEntry = {
             worker: slot.worker,
             slot,
@@ -278,7 +280,7 @@ export class PineWorkerEngine implements ScriptingEngine {
                 }
                 this.postTo(entry.worker, { kind: 'stop', sessionId });
                 entry.footprints?.stop();
-                entry.slot.sessions.delete(sessionId);
+                this.releaseExecSlot(entry, sessionId);
                 this.sessions.delete(sessionId);
                 for (const [reqId, w] of this.contextWaits) {
                     if (w.sessionId === sessionId) {
@@ -384,7 +386,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         }
         s.dirtyBars = false;
         this.clearStaticThrottle(s);
-        this.postRun(s, { kind: 'notifyBars', sessionId, bars: this.barsOf(s.req) });
+        this.postRun(s, this.buildStaticNotifyMsg(sessionId, s, reason, forceRestart));
     }
 
     private clearStaticThrottle(s: SessionEntry): void {
@@ -400,8 +402,41 @@ export class PineWorkerEngine implements ScriptingEngine {
             s.staticThrottleTimer = null;
             if (!this.sessions.has(sessionId) || s.pendingRuns > 0 || !s.dirtyBars) return;
             s.dirtyBars = false;
-            this.postRun(s, { kind: 'notifyBars', sessionId, bars: this.barsOf(s.req) });
+            this.postRun(s, this.buildStaticNotifyMsg(sessionId, s));
         }, Math.max(1, delayMs));
+    }
+
+    /**
+     * Build a static `notifyBars` message. On real-sized histories (`bars.length > 64`)
+     * where the oldest bar is unchanged and the tip advanced/mutated in place, ship only
+     * the tail delta (`delta: true`) instead of structured-cloning 10k–20k bars on every tick.
+     */
+    private buildStaticNotifyMsg(
+        sessionId: number,
+        s: SessionEntry,
+        reason?: 'backfill' | 'complete',
+        forceRestart = false,
+    ): MainToWorker {
+        const bars = this.barsOf(s.req);
+        const prefixUnchanged =
+            !forceRestart &&
+            reason !== 'complete' &&
+            !s.deferred &&
+            bars.length > 64 &&
+            s.firstSentTime > 0 &&
+            bars[0]!.time === s.firstSentTime &&
+            bars[bars.length - 1]!.time >= s.lastSentTime;
+        if (prefixUnchanged) {
+            let start = bars.length - 1;
+            while (start > 0 && bars[start - 1]!.time >= s.lastSentTime) start -= 1;
+            const tail = bars.slice(start);
+            s.lastSentTime = tail[tail.length - 1]!.time;
+            return { kind: 'notifyBars', sessionId, bars: tail, delta: true };
+        }
+        s.deferred = false;
+        s.firstSentTime = bars[0]?.time ?? 0;
+        s.lastSentTime = bars[bars.length - 1]?.time ?? 0;
+        return { kind: 'notifyBars', sessionId, bars };
     }
 
     /** Post a message that triggers exactly one worker run (acked by one `done`/`error`). */
@@ -423,7 +458,7 @@ export class PineWorkerEngine implements ScriptingEngine {
                     this.scheduleStaticFlush(sessionId, s, this.staticBarThrottleMs);
                 } else {
                     s.dirtyBars = false;
-                    this.postRun(s, { kind: 'notifyBars', sessionId, bars: this.barsOf(s.req) });
+                    this.postRun(s, this.buildStaticNotifyMsg(sessionId, s));
                 }
             }
         }
@@ -511,28 +546,60 @@ export class PineWorkerEngine implements ScriptingEngine {
         return this.prepWorker;
     }
 
-    private acquireExecSlot(sessionId: number): ExecWorkerSlot {
-        // Reuse an idle worker if available; otherwise grow pool up to poolSize; otherwise pick least-loaded.
+    private acquireExecSlot(sessionId: number, mode: 'static' | 'live'): ExecWorkerSlot {
+        const addTo = (slot: ExecWorkerSlot): ExecWorkerSlot => {
+            slot.sessions.add(sessionId);
+            if (mode === 'live') slot.liveSessions += 1;
+            else slot.staticSessions += 1;
+            return slot;
+        };
+        // Reuse an idle worker if available; otherwise grow pool up to poolSize.
         const idle = this.execWorkers.find((slot) => slot.sessions.size === 0);
-        if (idle) {
-            idle.sessions.add(sessionId);
-            return idle;
-        }
+        if (idle) return addTo(idle);
         if (this.execWorkers.length < this.poolSize) {
             const slot: ExecWorkerSlot = {
                 worker: this.attachWorker(this.spawn()),
-                sessions: new Set([sessionId]),
+                sessions: new Set(),
+                liveSessions: 0,
+                staticSessions: 0,
             };
             this.execWorkers.push(slot);
-            return slot;
+            return addTo(slot);
         }
-        let best = this.execWorkers[0]!;
-        for (let i = 1; i < this.execWorkers.length; i += 1) {
-            const cand = this.execWorkers[i]!;
-            if (cand.sessions.size < best.sessions.size) best = cand;
+        // Pool is full: isolate `live` streams from long-running `static` viewport scripts
+        // so static reruns don't head-of-line block live ticks on the same worker thread.
+        if (mode === 'live') {
+            const pureLive = this.execWorkers.filter((s) => s.staticSessions === 0);
+            const pool = pureLive.length > 0 ? pureLive : this.execWorkers;
+            let best = pool[0]!;
+            for (let i = 1; i < pool.length; i += 1) {
+                const cand = pool[i]!;
+                if (cand.sessions.size < best.sessions.size) best = cand;
+            }
+            return addTo(best);
         }
-        best.sessions.add(sessionId);
-        return best;
+        // `static`: prefer a worker that already hosts static runs (packing static scripts
+        // together to protect pure-live workers), else pick the worker with fewest live sessions.
+        const existingStatic = this.execWorkers.filter((s) => s.staticSessions > 0);
+        const pool = existingStatic.length > 0 ? existingStatic : this.execWorkers;
+        let best = pool[0]!;
+        for (let i = 1; i < pool.length; i += 1) {
+            const cand = pool[i]!;
+            if (
+                cand.liveSessions < best.liveSessions ||
+                (cand.liveSessions === best.liveSessions && cand.sessions.size < best.sessions.size)
+            ) {
+                best = cand;
+            }
+        }
+        return addTo(best);
+    }
+
+    private releaseExecSlot(entry: SessionEntry, sessionId: number): void {
+        if (entry.slot.sessions.delete(sessionId)) {
+            if (entry.mode === 'live') entry.slot.liveSessions = Math.max(0, entry.slot.liveSessions - 1);
+            else entry.slot.staticSessions = Math.max(0, entry.slot.staticSessions - 1);
+        }
     }
 
     private postTo(worker: WorkerLike, msg: MainToWorker): void {

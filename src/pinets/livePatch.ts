@@ -100,6 +100,7 @@ interface PointSeriesTrack {
     prefixCheckIdx: number;
     prefixCheckTime: number;
     hasPerBarColor: boolean;
+    offset: number;
     requiresFullOnLenChange: boolean;
     hasTrackPrice: boolean;
     trackPriceId?: string;
@@ -570,7 +571,9 @@ export class LiveModelPatcher {
                         });
                     } else {
                         if (!('points' in spec)) return null;
-                        if (spec.points.length !== data.length && offset === 0) return null;
+                        const expectedLen = data.length + Math.max(0, offset);
+                        if (spec.points.length !== expectedLen) return null;
+                        if (Math.abs(offset) > 256) return null;
                         const hasTrackPrice = options.trackprice === true;
                         let trackPriceId: string | undefined;
                         if (hasTrackPrice) {
@@ -579,6 +582,7 @@ export class LiveModelPatcher {
                             priceLineIdx += 1;
                         }
                         const hasPerBarColor = spec.points.some((pt) => pt.color !== undefined);
+                        const patchStart = offset === 0 ? tailStart : Math.max(0, tailStart + offset);
                         seriesTracks.push({
                             kind: 'points',
                             key,
@@ -587,27 +591,20 @@ export class LiveModelPatcher {
                             prefixCheckIdx,
                             prefixCheckTime,
                             hasPerBarColor,
+                            offset,
                             requiresFullOnLenChange: (showLast !== undefined && showLast > 0) || offset !== 0,
                             hasTrackPrice,
                             trackPriceId,
                             trackPriceTitle: asString(p.title) ?? key,
                             trackPriceWidth: asNumber(options.linewidth),
                             repColor: spec.style.color,
-                            prevTail: offset === 0 ? spec.points.slice(tailStart) : [],
-                            prevTailStart: tailStart,
+                            prevTail: spec.points.slice(patchStart),
+                            prevTailStart: patchStart,
                         });
                     }
                     seriesIdx += 1;
                     break;
                 }
-            }
-        }
-
-        // If any series uses `offset != 0`, keep baseline ineligible for incremental point patching
-        // on forming-bar ticks unless length stays identical and we skip offset series cleanly.
-        for (const tr of seriesTracks) {
-            if (tr.kind === 'points' && tr.requiresFullOnLenChange && tr.prevTail.length === 0) {
-                return null;
             }
         }
 
@@ -701,6 +698,7 @@ export class LiveModelPatcher {
         // 2. Series (line-like & candle/bar) tail deltas.
         const seriesDeltas: Array<SeriesPointsTailDelta | SeriesBarsTailDelta> = [];
         const trackPriceUpdates = new Map<string, { price: number; color?: string }>();
+        const nextOffsetTails = new Map<PointSeriesTrack, SeriesPoint[]>();
 
         for (const tr of b.seriesTracks) {
             const data = plotsObj[tr.key]?.data;
@@ -713,15 +711,36 @@ export class LiveModelPatcher {
 
             if (tr.kind === 'points') {
                 const newTail: SeriesPoint[] = [];
-                for (let i = start; i < data.length; i += 1) {
-                    const d = data[i]!;
-                    if (!tr.hasPerBarColor && isVisibleColor(d.options?.color)) {
-                        // Per-bar coloring activated on a previously flat-colored series → full rebuild.
-                        return null;
+                let emitFromIndex = start;
+                if (tr.offset === 0) {
+                    for (let i = start; i < data.length; i += 1) {
+                        const d = data[i]!;
+                        if (!tr.hasPerBarColor && isVisibleColor(d.options?.color)) {
+                            // Per-bar coloring activated on a previously flat-colored series → full rebuild.
+                            return null;
+                        }
+                        newTail.push(convertPoint(d, tr.hasPerBarColor));
                     }
-                    newTail.push(convertPoint(d, tr.hasPerBarColor));
+                } else {
+                    // Same-length forming-bar tick on an offset plot: slot timestamps are unchanged
+                    // (`tr.prevTail[k].time`), so re-time the converted shifted tail in O(|offset|).
+                    emitFromIndex = tr.prevTailStart;
+                    for (let k = 0; k < tr.prevTail.length; k += 1) {
+                        const slot = emitFromIndex + k;
+                        const srcIdx = slot - tr.offset;
+                        const slotTime = tr.prevTail[k]!.time;
+                        if (srcIdx >= 0 && srcIdx < data.length) {
+                            const d = data[srcIdx]!;
+                            if (!tr.hasPerBarColor && isVisibleColor(d.options?.color)) return null;
+                            const pt = convertPoint(d, tr.hasPerBarColor);
+                            newTail.push(pt.color !== undefined ? { time: slotTime, value: pt.value, color: pt.color } : { time: slotTime, value: pt.value });
+                        } else {
+                            newTail.push({ time: slotTime, value: null });
+                        }
+                    }
+                    nextOffsetTails.set(tr, newTail);
                 }
-                let changed = data.length !== tr.prevLen || start !== tr.prevTailStart || newTail.length !== tr.prevTail.length;
+                let changed = data.length !== tr.prevLen || emitFromIndex !== tr.prevTailStart || newTail.length !== tr.prevTail.length;
                 if (!changed) {
                     for (let i = 0; i < newTail.length; i += 1) {
                         if (!seriesPointEqual(newTail[i], tr.prevTail[i])) {
@@ -731,7 +750,7 @@ export class LiveModelPatcher {
                     }
                 }
                 if (changed) {
-                    seriesDeltas.push({ seriesIdx: tr.seriesIdx, kind: 'points', fromIndex: start, points: newTail });
+                    seriesDeltas.push({ seriesIdx: tr.seriesIdx, kind: 'points', fromIndex: emitFromIndex, points: newTail });
                     anyChange = true;
                 }
                 if (tr.hasTrackPrice && tr.trackPriceId) {
@@ -890,12 +909,13 @@ export class LiveModelPatcher {
         }
 
         // 6. Active drawings (O(active objects), never O(20k bars)) + strategy trades.
-        let nextLines: DrawingLine[] | undefined;
-        let nextBoxes: DrawingBox[] | undefined;
-        let nextLabels: DrawingLabel[] | undefined;
-        let nextPolylines: DrawingPolyline[] | undefined;
-        let nextLinefills: DrawingLinefill[] | undefined;
-        let nextTables: DrawingTable[] | undefined;
+        // Cache computed signatures so changed collections are NOT JSON.stringify'd a second time on commit.
+        let nextSigLines: string | undefined;
+        let nextSigBoxes: string | undefined;
+        let nextSigLabels: string | undefined;
+        let nextSigPolylines: string | undefined;
+        let nextSigLinefills: string | undefined;
+        let nextSigTables: string | undefined;
 
         if (b.drawingPlots.length > 0) {
             const ids = new IdentityMap();
@@ -940,7 +960,7 @@ export class LiveModelPatcher {
             } else if (hasDrawingLabelPlots) {
                 const sig = fastSig(labels);
                 if (sig !== b.sigLabels) {
-                    nextLabels = labels;
+                    nextSigLabels = sig;
                     delta.labels = labels;
                     anyChange = true;
                 }
@@ -948,43 +968,43 @@ export class LiveModelPatcher {
 
             const sigL = fastSig(lines);
             if (sigL !== b.sigLines) {
-                nextLines = lines;
+                nextSigLines = sigL;
                 delta.lines = lines;
                 anyChange = true;
             }
             const sigB = fastSig(boxes);
             if (sigB !== b.sigBoxes) {
-                nextBoxes = boxes;
+                nextSigBoxes = sigB;
                 delta.boxes = boxes;
                 anyChange = true;
             }
             const sigP = fastSig(polylines);
             if (sigP !== b.sigPolylines) {
-                nextPolylines = polylines;
+                nextSigPolylines = sigP;
                 delta.polylines = polylines;
                 anyChange = true;
             }
             const sigLf = fastSig(linefills);
             if (sigLf !== b.sigLinefills) {
-                nextLinefills = linefills;
+                nextSigLinefills = sigLf;
                 delta.linefills = linefills;
                 anyChange = true;
             }
             const sigT = fastSig(tables);
             if (sigT !== b.sigTables) {
-                nextTables = tables;
+                nextSigTables = sigT;
                 delta.tables = tables;
                 anyChange = true;
             }
         }
 
         // Strategy trades.
-        let nextTrades: TradeExecution[] | undefined;
+        let nextSigTrades: string | undefined;
         if (root.strategy) {
             const trades = extractTrades(root);
             const sigTr = fastSig(trades);
             if (sigTr !== b.sigTrades) {
-                nextTrades = trades;
+                nextSigTrades = sigTr;
                 delta.trades = trades;
                 anyChange = true;
             }
@@ -1005,12 +1025,18 @@ export class LiveModelPatcher {
             tr.prevLen = data.length;
             tr.prefixCheckIdx = nextTailStart - 1;
             tr.prefixCheckTime = tr.prefixCheckIdx >= 0 ? (data[tr.prefixCheckIdx]?.time ?? NaN) : NaN;
-            tr.prevTailStart = nextTailStart;
             if (tr.kind === 'points') {
-                const tail: SeriesPoint[] = [];
-                for (let i = nextTailStart; i < data.length; i += 1) tail.push(convertPoint(data[i]!, tr.hasPerBarColor));
-                tr.prevTail = tail;
+                if (tr.offset !== 0) {
+                    const updatedTail = nextOffsetTails.get(tr);
+                    if (updatedTail) tr.prevTail = updatedTail;
+                } else {
+                    tr.prevTailStart = nextTailStart;
+                    const tail: SeriesPoint[] = [];
+                    for (let i = nextTailStart; i < data.length; i += 1) tail.push(convertPoint(data[i]!, tr.hasPerBarColor));
+                    tr.prevTail = tail;
+                }
             } else {
+                tr.prevTailStart = nextTailStart;
                 const bars: OHLCV[] = [];
                 const colors: Array<CandleBarColor | null> = [];
                 for (let i = nextTailStart; i < data.length; i += 1) {
@@ -1052,16 +1078,16 @@ export class LiveModelPatcher {
             b.lastPriceLines = nextPriceLines;
             b.sigPriceLines = fastSig(nextPriceLines);
         }
-        if (nextLines) b.sigLines = fastSig(nextLines);
-        if (nextBoxes) b.sigBoxes = fastSig(nextBoxes);
-        if (nextLabels) {
-            b.sigLabels = fastSig(nextLabels);
-            b.sigDrawingLabels = b.sigLabels;
+        if (nextSigLines !== undefined) b.sigLines = nextSigLines;
+        if (nextSigBoxes !== undefined) b.sigBoxes = nextSigBoxes;
+        if (nextSigLabels !== undefined) {
+            b.sigLabels = nextSigLabels;
+            b.sigDrawingLabels = nextSigLabels;
         }
-        if (nextPolylines) b.sigPolylines = fastSig(nextPolylines);
-        if (nextLinefills) b.sigLinefills = fastSig(nextLinefills);
-        if (nextTables) b.sigTables = fastSig(nextTables);
-        if (nextTrades) b.sigTrades = fastSig(nextTrades);
+        if (nextSigPolylines !== undefined) b.sigPolylines = nextSigPolylines;
+        if (nextSigLinefills !== undefined) b.sigLinefills = nextSigLinefills;
+        if (nextSigTables !== undefined) b.sigTables = nextSigTables;
+        if (nextSigTrades !== undefined) b.sigTrades = nextSigTrades;
 
         return anyChange ? delta : 'noop';
     }
