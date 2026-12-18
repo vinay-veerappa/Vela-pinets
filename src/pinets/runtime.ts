@@ -336,6 +336,19 @@ export function createSecondarySeriesCache(): SecondarySeriesCache {
     return { tail: new Map(), init: new Map() };
 }
 
+/**
+ * `calc_bars_count` (the declaration property, overridable from the indicator's Properties) caps
+ * how many trailing chart bars a script executes over — the same "maximum bars to calculate on"
+ * budget TradingView's declaration exposes. 0 / unset / non-finite = the full loaded history.
+ * Heavy scripts (200+ bar EMA warmups still settle within ~1000 bars; session levels need ~24 h)
+ * can drop from a 6000-bar 1m budget to ~1600 bars and finish a cold load in a fraction of the time.
+ */
+function calcBarsLimit(props: Record<string, InputValue> | undefined, prepared: PreparedScript): number {
+    let raw: unknown = props?.calc_bars_count;
+    if (raw === undefined && prepared.props) raw = prepared.props.find((p) => p.key === 'calc_bars_count')?.defval;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
 /** Run a prepared script once over `bars`, returning the neutral model + alerts/warnings. */
 export async function runPineStatic(opts: {
     ind: InstanceType<typeof Indicator>;
@@ -356,10 +369,16 @@ export async function runPineStatic(opts: {
     /** Optional pre-converted klines array (when the worker incrementally maintains klines across static ticks). */
     precomputedKlines?: Array<Record<string, number>>;
 }): Promise<PineRunResult> {
-    const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints, secCache, signal, precomputedKlines } = opts;
+    const { ind, bars: allBars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints, secCache, signal, precomputedKlines } = opts;
     ensurePineTablePatch();
     ensurePineMarkerPatch();
-    const klines = precomputedKlines ?? toKlines(bars, market.timeframe, market.symbolInfo, Date.now(), marketSession(market));
+    // Honor the script's calc_bars_count cap: run over only the trailing N bars (anchorTime below
+    // points at this slice's first bar, which is how the host already aligns tail-anchored models).
+    const barLimit = calcBarsLimit(props, prepared);
+    const cut = barLimit > 0 && allBars.length > barLimit ? allBars.length - barLimit : 0;
+    const bars = cut > 0 ? allBars.slice(cut) : allBars;
+    const rawKlines = precomputedKlines ?? toKlines(bars, market.timeframe, market.symbolInfo, Date.now(), marketSession(market));
+    const klines = cut > 0 && rawKlines.length === allBars.length ? rawKlines.slice(cut) : rawKlines;
     const initCache = secCache?.init;
     const source = {
         getMarketData: (sym?: string, tf?: string, limit?: number, sDate?: number, eDate?: number) => {
@@ -886,7 +905,15 @@ export function openLiveStream(opts: {
     onWarning?(warning: EngineWarning): void;
     onError?(error: Error): void;
 }): LiveStreamHandle {
-    const bars = opts.bars();
+    // `calc_bars_count` cap: the live stream (like the static run) executes over only the
+    // trailing N chart bars. The view is recomputed on every poll so new/updated bars still land,
+    // while the initial drain — the expensive part — stays bounded to N bars.
+    const barLimit = calcBarsLimit(opts.props, opts.prepared);
+    const barsView = (): OHLCV[] => {
+        const all = opts.bars();
+        return barLimit > 0 && all.length > barLimit ? all.slice(-barLimit) : all;
+    };
+    const bars = barsView();
     ensurePineTablePatch();
     ensurePineMarkerPatch();    
     const ind = indicatorFor(opts.cache, opts.token.source, opts.inputs, opts.props ?? {}, opts.prepared.inputs);
@@ -894,7 +921,7 @@ export function openLiveStream(opts: {
     // pageSize = full length: the initial drain must emit ONE complete model (a smaller
     // page would mount a partial one); ≥1 so an empty array can't zero the page size.
     const initialLen = Math.max(1, bars.length);
-    const provider = makeLiveProvider(opts.bars, opts.market, opts.fetchSeries, opts.footprints, opts.secCache);
+    const provider = makeLiveProvider(barsView, opts.market, opts.fetchSeries, opts.footprints, opts.secCache);
     const pine = new PineTS(provider as never, chartTickerOf(opts.market()), opts.market().timeframe, initialLen, undefined, undefined, {
         ...HOST_PINE_BUDGET_OPTS,
         ...(opts.signal ? { signal: opts.signal } : {}),
