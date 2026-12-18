@@ -683,8 +683,15 @@ function isCalendarTimeframe(tf: string | undefined): boolean {
 
 /** Secondary `request.security()` tail refresh TTLs inside a live streaming session. */
 const SECONDARY_CALENDAR_TAIL_TTL_MS = 300_000;
-const SECONDARY_INTRADAY_TAIL_TTL_MS = 3_000;
 const SECONDARY_INIT_COALESCE_TTL_MS = 10_000;
+
+function secondaryIntradayTailTtlMs(tf: string | undefined): number {
+    const mins = tfMinutesFor(tf);
+    if (mins == null || mins <= 1) return 10_000;
+    if (mins <= 5) return 15_000;
+    if (mins <= 15) return 30_000;
+    return 60_000;
+}
 
 export function makeLiveProvider(
     getBars: () => OHLCV[],
@@ -735,7 +742,7 @@ export function makeLiveProvider(
                 // Live tail poll from PineTS._updateMarketData(): sDate set, eDate & limit omitted.
                 const isTailPoll = sDate != null && eDate == null && limit == null;
                 if (isTailPoll) {
-                    const ttl = isCalendarTimeframe(tf) ? SECONDARY_CALENDAR_TAIL_TTL_MS : SECONDARY_INTRADAY_TAIL_TTL_MS;
+                    const ttl = isCalendarTimeframe(tf) ? SECONDARY_CALENDAR_TAIL_TTL_MS : secondaryIntradayTailTtlMs(tf);
                     let st = secTailState.get(secKey);
                     if (!st) {
                         st = { lastFetchMs: 0, lastSig: '', rev: 0, lastTail: [] };
