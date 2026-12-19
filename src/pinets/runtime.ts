@@ -343,7 +343,7 @@ export function createSecondarySeriesCache(): SecondarySeriesCache {
  * Heavy scripts (200+ bar EMA warmups still settle within ~1000 bars; session levels need ~24 h)
  * can drop from a 6000-bar 1m budget to ~1600 bars and finish a cold load in a fraction of the time.
  */
-function calcBarsLimit(props: Record<string, InputValue> | undefined, prepared: PreparedScript): number {
+export function calcBarsLimit(props: Record<string, InputValue> | undefined, prepared: PreparedScript): number {
     let raw: unknown = props?.calc_bars_count;
     if (raw === undefined && prepared.props) raw = prepared.props.find((p) => p.key === 'calc_bars_count')?.defval;
     return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;

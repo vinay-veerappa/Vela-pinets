@@ -11,7 +11,7 @@ import type { OHLCV } from '@luxalgo/vela/plugin';
 import type { BarRange } from '@luxalgo/vela/plugin';
 import type { InputValue } from '@luxalgo/vela/plugin';
 import type { MainToWorker, WorkerToMain, WorkerLike } from './protocol';
-import type { PineLibraryImport, PineLibraryResolver, PropsFilter } from '../pinets/runtime';
+import { calcBarsLimit, type PineLibraryImport, type PineLibraryResolver, type PropsFilter } from '../pinets/runtime';
 import { watchFootprints, type FootprintRange, type FootprintSource, type FootprintWatch } from '../pinets/footprints';
 import { isSeriesRefusal, refusalError, refusalFields } from '../pinets/refusals';
 import { applyModelDelta } from '../pinets/livePatch';
@@ -143,6 +143,8 @@ interface SessionEntry {
     lastStaticFinishMs: number;
     /** STATIC only: trailing-edge cooldown timer waiting to flush `dirtyBars`. */
     staticThrottleTimer: ReturnType<typeof setTimeout> | null;
+    /** Optional `calc_bars_count` trailing window cap — avoids cloning/restarting on older prepends. */
+    calcBarsLimit: number;
     /** The session's link to the engine's footprint source: a change there re-runs the session. */
     footprints?: FootprintWatch;
 }
@@ -225,7 +227,9 @@ export class PineWorkerEngine implements ScriptingEngine {
     execute(req: ExecutionRequest, handlers: ExecutionHandlers): ExecutionSession {
         const sessionId = ++this.sessionId;
         const mode: 'static' | 'live' = req.mode === 'live' ? 'live' : 'static';
-        const bars = this.barsOf(req);
+        const barLimit = calcBarsLimit(req.props, req.prepared);
+        const allBars = this.barsOf(req);
+        const bars = barLimit > 0 && allBars.length > barLimit ? allBars.slice(-barLimit) : allBars;
         const slot = this.acquireExecSlot(sessionId, mode);
         const entry: SessionEntry = {
             worker: slot.worker,
@@ -243,6 +247,7 @@ export class PineWorkerEngine implements ScriptingEngine {
             lastHiddenFlushMs: 0,
             lastStaticFinishMs: 0,
             staticThrottleTimer: null,
+            calcBarsLimit: barLimit,
         };
         // More footprint history re-runs the session the way a completed backfill does: a
         // fresh full snapshot, coalesced behind a static run in flight, a restarted stream.
@@ -290,6 +295,22 @@ export class PineWorkerEngine implements ScriptingEngine {
                 }
             },
             update: (inputs, props) => {
+                if (props && Object.prototype.hasOwnProperty.call(props, 'calc_bars_count')) {
+                    const nextLimit = calcBarsLimit(props, req.prepared);
+                    const prevLimit = entry.calcBarsLimit;
+                    entry.calcBarsLimit = nextLimit;
+                    // If the window widened (or became unbounded), refresh the worker's bar slice first.
+                    if (nextLimit !== prevLimit && (nextLimit === 0 || (prevLimit > 0 && nextLimit > prevLimit))) {
+                        const refreshed = this.barsForSession(entry);
+                        entry.firstSentTime = refreshed[0]?.time ?? 0;
+                        entry.lastSentTime = refreshed[refreshed.length - 1]?.time ?? 0;
+                        if (mode === 'live') {
+                            this.postTo(entry.worker, { kind: 'bars', sessionId, bars: refreshed, restart: true });
+                        } else {
+                            this.postRun(entry, { kind: 'notifyBars', sessionId, bars: refreshed });
+                        }
+                    }
+                }
                 const msg: MainToWorker = { kind: 'update', sessionId, inputs, ...(props ? { props } : {}) };
                 if (mode === 'live') {
                     this.postTo(entry.worker, msg);
@@ -335,7 +356,7 @@ export class PineWorkerEngine implements ScriptingEngine {
             s.hiddenDirty = false;
         }
         if (s.mode === 'live') {
-            const bars = this.barsOf(s.req);
+            const bars = this.barsForSession(s);
             if (reason === 'complete') {
                 // Skip redundant full restarts when the stream already started over the exact
                 // same historical prefix (e.g. a no-op backfill complete that prepended no bars),
@@ -371,6 +392,15 @@ export class PineWorkerEngine implements ScriptingEngine {
             if (s.firstSentTime === 0) s.firstSentTime = bars[0]!.time;
             s.lastSentTime = tail[tail.length - 1]!.time;
             return;
+        }
+        if (reason === 'complete' && !forceRestart && s.calcBarsLimit > 0 && s.pendingRuns === 0 && !s.deferred) {
+            const bars = this.barsForSession(s);
+            const sliceUnchanged =
+                bars.length > 0 &&
+                s.firstSentTime > 0 &&
+                bars[0]!.time === s.firstSentTime &&
+                bars[bars.length - 1]!.time === s.lastSentTime;
+            if (sliceUnchanged) return;
         }
         if (s.pendingRuns > 0) {
             s.dirtyBars = true;
@@ -411,13 +441,18 @@ export class PineWorkerEngine implements ScriptingEngine {
      * where the oldest bar is unchanged and the tip advanced/mutated in place, ship only
      * the tail delta (`delta: true`) instead of structured-cloning 10k–20k bars on every tick.
      */
+    private barsForSession(s: SessionEntry): OHLCV[] {
+        const bars = this.barsOf(s.req);
+        return s.calcBarsLimit > 0 && bars.length > s.calcBarsLimit ? bars.slice(-s.calcBarsLimit) : bars;
+    }
+
     private buildStaticNotifyMsg(
         sessionId: number,
         s: SessionEntry,
         reason?: 'backfill' | 'complete',
         forceRestart = false,
     ): MainToWorker {
-        const bars = this.barsOf(s.req);
+        const bars = this.barsForSession(s);
         const prefixUnchanged =
             !forceRestart &&
             reason !== 'complete' &&
