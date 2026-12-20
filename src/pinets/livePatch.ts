@@ -20,6 +20,7 @@ import { classifyStyle } from './styleMap';
 import { normColor, isVisibleColor, INVISIBLE_COLOR } from './colors';
 import { IdentityMap } from './identityMap';
 import { toLines, toBoxes, toLabels, toPolylines, toLinefills, toTables } from './drawings';
+import { hasVisibleTrackPrice } from './toScene';
 
 export interface SeriesPointsTailDelta {
     seriesIdx: number;
@@ -574,7 +575,7 @@ export class LiveModelPatcher {
                         const expectedLen = data.length + Math.max(0, offset);
                         if (spec.points.length !== expectedLen) return null;
                         if (Math.abs(offset) > 256) return null;
-                        const hasTrackPrice = options.trackprice === true;
+                        const hasTrackPrice = hasVisibleTrackPrice(rawToPinePlot(key, p));
                         let trackPriceId: string | undefined;
                         if (hasTrackPrice) {
                             hasTrackPrices = true;

@@ -12,14 +12,16 @@ function makeRawCtx(opts: {
     showLast?: number;
     offset?: number;
     trackprice?: boolean;
+    plotColor?: string;
     extraPlot?: boolean;
+    extraTrackPlot?: boolean;
 }) {
     const plots: Record<string, unknown> = {
         ema: {
             title: 'EMA',
             options: {
                 style: 'line',
-                color: '#2962FF',
+                color: opts.plotColor ?? '#2962FF',
                 linewidth: 2,
                 ...(opts.showLast ? { show_last: opts.showLast } : {}),
                 ...(opts.offset ? { offset: opts.offset } : {}),
@@ -55,6 +57,13 @@ function makeRawCtx(opts: {
             title: 'Extra',
             options: { style: 'line', color: '#ff0000' },
             data: opts.points.map((p) => ({ time: p.time, value: p.value + 1 })),
+        };
+    }
+    if (opts.extraTrackPlot) {
+        plots.tr2 = {
+            title: 'Track2',
+            options: { style: 'line', color: '#ff0000', trackprice: true },
+            data: opts.points.map((p) => ({ time: p.time, value: p.value + 5 })),
         };
     }
     return {
@@ -107,6 +116,29 @@ describe('LiveModelPatcher', () => {
         if (out4.kind !== 'delta') throw new Error('expected delta');
         current = applyModelDelta(current, out4.delta);
         expect(current).toEqual(buildFull(ctx4));
+    });
+
+    it('skips transparent trackprice plots and keeps a later visible trackprice line aligned', () => {
+        const patcher = new LiveModelPatcher();
+        const pts = Array.from({ length: 60 }, (_, i) => ({ time: 1000 + i * 60_000, value: 100 + i }));
+        const opts = { points: pts, trackprice: true, plotColor: '#2962FF00', extraTrackPlot: true };
+        const ctx1 = makeRawCtx(opts);
+        const out1 = patcher.process(ctx1, 'inst-1', buildFull);
+        expect(out1.kind).toBe('full');
+        if (out1.kind !== 'full') throw new Error('expected full');
+        expect(out1.model.priceLines.map((l) => l.title)).toEqual(['Track2']);
+        expect(out1.model.priceLines[0]!.price).toBe(100 + 59 + 5);
+
+        const pts3 = pts.slice();
+        pts3[pts3.length - 1] = { time: pts3[pts3.length - 1]!.time, value: 999.5 };
+        const ctx3 = makeRawCtx({ points: pts3, trackprice: true, plotColor: '#2962FF00', extraTrackPlot: true });
+        const out3 = patcher.process(ctx3, 'inst-1', buildFull);
+        expect(out3.kind).toBe('delta');
+        if (out3.kind !== 'delta') throw new Error('expected delta');
+        expect(out3.delta.priceLines).toHaveLength(1);
+        expect(out3.delta.priceLines![0]!.price).toBe(1004.5);
+        const next = applyModelDelta(out1.model, out3.delta);
+        expect(next).toEqual(buildFull(ctx3));
     });
 
     it('tracks drawings & barColors incrementally and suppresses unchanged drawings', () => {

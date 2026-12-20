@@ -2,6 +2,14 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [Unreleased]
+
+### Fixed
+
+- **Fully transparent tracked plots stay hidden.** A `plot(..., trackprice=true)`
+  whose color is `na` or fully transparent no longer draws a dotted price line in
+  the theme text color; the line is omitted instead of falling back to a visible color.
+
 ## [v0.3.6]
 
 ### Changed

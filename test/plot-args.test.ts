@@ -295,6 +295,26 @@ describe('toScene · trackprice', () => {
         const { model } = toScene(runOf([plotOf('P', [10, 20], { color: '#ff0000' })]), 'ind');
         expect(model.priceLines).toHaveLength(0);
     });
+
+    it('omits the line when the plot color is fully transparent or na', () => {
+        for (const color of ['#ff000000', 'rgba(255, 0, 0, 0)', 'na']) {
+            const { model } = toScene(runOf([plotOf('P', [10, 20, 30], { color, trackprice: true })]), 'ind');
+            expect(model.priceLines, color).toHaveLength(0);
+        }
+    });
+
+    it('omits the line when the last finite point carries a transparent color', () => {
+        const plot = plotOf('P', [10, 20, 30], { color: '#ff0000', trackprice: true });
+        plot.data[2]!.options = { color: '#ff000000' };
+        const { model } = toScene(runOf([plot]), 'ind');
+        expect(model.priceLines).toHaveLength(0);
+    });
+
+    it('keeps the legacy color-less fallback when no color is supplied at all', () => {
+        const { model } = toScene(runOf([plotOf('P', [10, 20], { trackprice: true })]), 'ind');
+        expect(model.priceLines).toHaveLength(1);
+        expect(model.priceLines[0]!.color).toBeUndefined();
+    });
 });
 
 describe('display through real PineTS (member names; `+` / `-` as set operations where pinets computes them)', () => {

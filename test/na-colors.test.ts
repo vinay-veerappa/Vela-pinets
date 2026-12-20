@@ -22,6 +22,13 @@ plot(close + 3, "p_plain")
 plotshape(true, "ps_cond", style=shape.triangleup, color = close > open ? color.red : na)
 `;
 
+const TRACKPRICE_SOURCE = `//@version=6
+indicator("trackprice invisible colors")
+plot(close, "tp_transparent", color = color.new(color.red, 100), trackprice = true)
+plot(close, "tp_na", color = na, trackprice = true)
+plot(close, "tp_visible", color = color.red, trackprice = true)
+`;
+
 // The reported repro, verbatim (plus a `na` variant and a filled control).
 const LABELS_SOURCE = `//@version=6
 indicator("My script")
@@ -94,6 +101,11 @@ describe('na / color(na) as plot colors (real PineTS run)', () => {
         const markers = model.labels?.filter((l) => l.id.includes(':ps_cond#')) ?? [];
         // The shape condition is `true` on all 30 bars, but only the 15 up bars have a color.
         expect(markers).toHaveLength(15);
+    });
+
+    it('omits trackprice lines for fully transparent / na colors', async () => {
+        const model = await runModel(TRACKPRICE_SOURCE);
+        expect(model.priceLines.map((l) => l.title)).toEqual(['tp_visible']);
     });
 });
 

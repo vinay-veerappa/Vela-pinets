@@ -4,7 +4,7 @@ import type { SeriesSpec, SeriesPoint, LineLikeKind, LineLikeStyle, LineStyle, C
 import type { Fill, FillGradientStop, Background, PriceLine } from '@luxalgo/vela/plugin';
 import type { DrawingLine, DrawingBox, DrawingLabel, DrawingPolyline, DrawingLinefill, DrawingTable } from '@luxalgo/vela/plugin';
 import type { TradeExecution } from '@luxalgo/vela/plugin';
-import type { PineRun, PinePlot, PineTrade } from './PineRun';
+import type { PineRun, PinePlot, PinePlotPoint, PineTrade } from './PineRun';
 import { asString, asNumber } from './PineRun';
 import { classifyStyle } from './styleMap';
 import { normColor, isVisibleColor, INVISIBLE_COLOR } from './colors';
@@ -290,28 +290,59 @@ function applyShowLast(points: SeriesPoint[], showLast: number | undefined, conn
     return points.map((p, i) => (i < first ? { ...p, value: null } : p));
 }
 
+function lastFinitePlotValue(plot: PinePlot): { point: PinePlotPoint; value: number } | null {
+    for (let i = plot.data.length - 1; i >= 0; i -= 1) {
+        const d = plot.data[i]!;
+        if (typeof d.value === 'number' && Number.isFinite(d.value)) return { point: d, value: d.value };
+    }
+    return null;
+}
+
+/**
+ * Resolve the color for a `trackprice` line. Returns `null` when the tracked
+ * point/plot is explicitly invisible (`na` or fully transparent) — the line must
+ * be omitted rather than left colorless for the renderer to paint in the theme
+ * foreground. `undefined` means no color was supplied (legacy fallback).
+ */
+export function trackPriceLineColor(plot: PinePlot): string | null | undefined {
+    const last = lastFinitePlotValue(plot);
+    if (!last) return undefined;
+    if (last.point.options && 'color' in last.point.options) {
+        return normColor(last.point.options.color) ?? null;
+    }
+    if ('color' in plot.options) {
+        return normColor(plot.options.color) ?? null;
+    }
+    return normColor(representativeColor(plot)) ?? undefined;
+}
+
+/** Whether a plot emits a `trackprice` line at all (finite value + visible color). */
+export function hasVisibleTrackPrice(plot: PinePlot): boolean {
+    return plot.options.trackprice === true && lastFinitePlotValue(plot) !== null && trackPriceLineColor(plot) !== null;
+}
+
 /**
  * Pine `trackprice=true` extends the plot's LAST value across the pane as a
  * dotted price line. Deliberately independent of `display`: the documented
  * Pine idiom draws only the level (`display.none`, or `show_last=1` with a far
- * negative offset), so the level must survive a hidden plot.
+ * negative offset), so the level must survive a hidden plot. A plot whose color
+ * is explicitly invisible stays silent instead of falling back to the theme color.
  */
 function trackPriceLine(plot: PinePlot, title: string, instanceId: string, ids: IdentityMap): PriceLine | null {
     if (plot.options.trackprice !== true) return null;
-    for (let i = plot.data.length - 1; i >= 0; i -= 1) {
-        const d = plot.data[i]!;
-        if (typeof d.value !== 'number' || !Number.isFinite(d.value)) continue;
-        return {
-            id: ids.next(instanceId, 'hline', title),
-            paneId: 'unrouted',
-            price: d.value,
-            color: normColor(d.options?.color) ?? normColor(representativeColor(plot)),
-            lineStyle: 'dotted',
-            width: asNumber(plot.options.linewidth),
-            title,
-        };
-    }
-    return null;
+    const last = lastFinitePlotValue(plot);
+    if (!last) return null;
+    const color = trackPriceLineColor(plot);
+    if (color === null) return null;
+    return {
+        id: ids.next(instanceId, 'hline', title),
+        paneId: 'unrouted',
+        price: last.value,
+        color,
+        lineStyle: 'dotted',
+        width: asNumber(plot.options.linewidth),
+        title,
+    };
 }
 
 /** Per-bar plotcandle/plotbar colors (`color`/`wickcolor`/`bordercolor`), or null if none vary. */
