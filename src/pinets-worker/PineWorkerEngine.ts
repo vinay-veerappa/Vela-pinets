@@ -83,6 +83,14 @@ export interface PineWorkerOptions {
      * monopolize worker CPU at 100% under 1 Hz live ticks. Defaults to `0` (disabled).
      */
     staticBarThrottleMs?: number;
+    /**
+     * Minimum interval (ms) between intra-bar live-mode tick flushes (`notifyBars()`
+     * when the forming bar's timestamp is unchanged). Leading+trailing coalesced so
+     * high-frequency quote streams (15–25 Hz) do not re-execute live Pine scripts on
+     * every tick. New bars / bar closes and `'complete'` restarts always flush
+     * immediately (0 ms). Defaults to `0` (disabled).
+     */
+    liveBarThrottleMs?: number;
     /** Override visibility check (tests inject a fake; defaults to `document.hidden`). */
     isDocumentHidden?: () => boolean;
 }
@@ -143,6 +151,12 @@ interface SessionEntry {
     lastStaticFinishMs: number;
     /** STATIC only: trailing-edge cooldown timer waiting to flush `dirtyBars`. */
     staticThrottleTimer: ReturnType<typeof setTimeout> | null;
+    /** LIVE only: timestamp (ms) of the last live tail flush (drives `liveBarThrottleMs`). */
+    lastLiveFlushMs: number;
+    /** LIVE only: intra-bar tick arrived during the throttle window and awaits trailing flush. */
+    liveDirty: boolean;
+    /** LIVE only: trailing-edge timer waiting to flush `liveDirty`. */
+    liveThrottleTimer: ReturnType<typeof setTimeout> | null;
     /** Optional `calc_bars_count` trailing window cap — avoids cloning/restarting on older prepends. */
     calcBarsLimit: number;
     /** The session's link to the engine's footprint source: a change there re-runs the session. */
@@ -173,6 +187,7 @@ export class PineWorkerEngine implements ScriptingEngine {
     private readonly progressiveTailBars: number;
     private readonly hiddenBarThrottleMs: number;
     private readonly staticBarThrottleMs: number;
+    private readonly liveBarThrottleMs: number;
     private readonly isDocumentHidden: () => boolean;
     private readonly onVisibilityChange: (() => void) | null;
     private readonly defaultProps: Record<string, InputValue> | undefined;
@@ -191,6 +206,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.progressiveTailBars = opts.progressiveTailBars === undefined ? DEFAULT_PROGRESSIVE_TAIL_BARS : Math.max(0, Math.floor(opts.progressiveTailBars));
         this.hiddenBarThrottleMs = opts.hiddenBarThrottleMs === undefined ? DEFAULT_HIDDEN_BAR_THROTTLE_MS : Math.max(0, Math.floor(opts.hiddenBarThrottleMs));
         this.staticBarThrottleMs = opts.staticBarThrottleMs === undefined ? 0 : Math.max(0, Math.floor(opts.staticBarThrottleMs));
+        this.liveBarThrottleMs = opts.liveBarThrottleMs === undefined ? 0 : Math.max(0, Math.floor(opts.liveBarThrottleMs));
         this.isDocumentHidden =
             opts.isDocumentHidden ??
             (() => typeof document !== 'undefined' && document.hidden === true);
@@ -247,6 +263,9 @@ export class PineWorkerEngine implements ScriptingEngine {
             lastHiddenFlushMs: 0,
             lastStaticFinishMs: 0,
             staticThrottleTimer: null,
+            lastLiveFlushMs: 0,
+            liveDirty: false,
+            liveThrottleTimer: null,
             calcBarsLimit: barLimit,
         };
         // More footprint history re-runs the session the way a completed backfill does: a
@@ -279,10 +298,8 @@ export class PineWorkerEngine implements ScriptingEngine {
                     this.postTo(entry.worker, { kind: 'getContext', sessionId, reqId, select });
                 }),
             stop: () => {
-                if (entry.staticThrottleTimer !== null) {
-                    clearTimeout(entry.staticThrottleTimer);
-                    entry.staticThrottleTimer = null;
-                }
+                this.clearStaticThrottle(entry);
+                this.clearLiveThrottle(entry);
                 this.postTo(entry.worker, { kind: 'stop', sessionId });
                 entry.footprints?.stop();
                 this.releaseExecSlot(entry, sessionId);
@@ -313,6 +330,7 @@ export class PineWorkerEngine implements ScriptingEngine {
                 }
                 const msg: MainToWorker = { kind: 'update', sessionId, inputs, ...(props ? { props } : {}) };
                 if (mode === 'live') {
+                    this.clearLiveThrottle(entry);
                     this.postTo(entry.worker, msg);
                     entry.footprints?.runStarted(true); // the worker re-streams
                 } else this.postRun(entry, msg);
@@ -364,10 +382,12 @@ export class PineWorkerEngine implements ScriptingEngine {
                 const prefixUnchanged = !forceRestart && !s.deferred && bars.length > 0 && s.firstSentTime > 0 && bars[0]!.time === s.firstSentTime;
                 if (!prefixUnchanged) {
                     // Backfill finished (or older history prepended): (re)start over full depth.
+                    this.clearLiveThrottle(s);
                     this.postTo(s.worker, { kind: 'bars', sessionId, bars, restart: true });
                     s.deferred = false;
                     s.firstSentTime = bars[0]?.time ?? 0;
                     s.lastSentTime = bars[bars.length - 1]?.time ?? 0;
+                    s.lastLiveFlushMs = Date.now();
                     s.footprints?.runStarted(true);
                     return;
                 }
@@ -376,21 +396,29 @@ export class PineWorkerEngine implements ScriptingEngine {
             // live stream cleanly over the new window so worker bars & PineTS histories don't
             // grow unbounded over multi-day sessions.
             if (!s.deferred && bars.length > 0 && s.firstSentTime > 0 && bars[0]!.time > s.firstSentTime) {
+                this.clearLiveThrottle(s);
                 this.postTo(s.worker, { kind: 'bars', sessionId, bars, restart: true });
                 s.firstSentTime = bars[0]!.time;
                 s.lastSentTime = bars[bars.length - 1]!.time;
+                s.lastLiveFlushMs = Date.now();
                 s.footprints?.runStarted(true);
                 return;
             }
             // A tick: ship only the bars at/after the last sent one (>= — the forming bar
             // keeps its open time across updates; a heal's whole range arrives the same way).
             if (bars.length === 0 || bars[bars.length - 1]!.time < s.lastSentTime) return;
-            let start = bars.length - 1;
-            while (start > 0 && bars[start - 1]!.time >= s.lastSentTime) start -= 1;
-            const tail = bars.slice(start);
-            this.postTo(s.worker, { kind: 'bars', sessionId, bars: tail });
-            if (s.firstSentTime === 0) s.firstSentTime = bars[0]!.time;
-            s.lastSentTime = tail[tail.length - 1]!.time;
+            const newestTime = bars[bars.length - 1]!.time;
+            const isIntraBarTick = reason === undefined && s.lastSentTime > 0 && newestTime === s.lastSentTime;
+            if (isIntraBarTick && this.liveBarThrottleMs > 0 && s.lastLiveFlushMs > 0) {
+                const remaining = this.liveBarThrottleMs - (Date.now() - s.lastLiveFlushMs);
+                if (remaining > 0) {
+                    s.liveDirty = true;
+                    this.scheduleLiveFlush(sessionId, s, remaining);
+                    return;
+                }
+            }
+            this.clearLiveThrottle(s);
+            this.flushLiveTail(sessionId, s, bars);
             return;
         }
         if (reason === 'complete' && !forceRestart && s.calcBarsLimit > 0 && s.pendingRuns === 0 && !s.deferred) {
@@ -424,6 +452,36 @@ export class PineWorkerEngine implements ScriptingEngine {
             clearTimeout(s.staticThrottleTimer);
             s.staticThrottleTimer = null;
         }
+    }
+
+    private clearLiveThrottle(s: SessionEntry): void {
+        if (s.liveThrottleTimer !== null) {
+            clearTimeout(s.liveThrottleTimer);
+            s.liveThrottleTimer = null;
+        }
+        s.liveDirty = false;
+    }
+
+    private flushLiveTail(sessionId: number, s: SessionEntry, bars: OHLCV[]): void {
+        if (bars.length === 0 || bars[bars.length - 1]!.time < s.lastSentTime) return;
+        let start = bars.length - 1;
+        while (start > 0 && bars[start - 1]!.time >= s.lastSentTime) start -= 1;
+        const tail = bars.slice(start);
+        this.postTo(s.worker, { kind: 'bars', sessionId, bars: tail });
+        if (s.firstSentTime === 0) s.firstSentTime = bars[0]!.time;
+        s.lastSentTime = tail[tail.length - 1]!.time;
+        s.lastLiveFlushMs = Date.now();
+    }
+
+    private scheduleLiveFlush(sessionId: number, s: SessionEntry, delayMs: number): void {
+        if (s.liveThrottleTimer !== null) return;
+        s.liveThrottleTimer = setTimeout(() => {
+            s.liveThrottleTimer = null;
+            if (!this.sessions.has(sessionId) || !s.liveDirty) return;
+            s.liveDirty = false;
+            const bars = this.barsForSession(s);
+            this.flushLiveTail(sessionId, s, bars);
+        }, Math.max(1, delayMs));
     }
 
     private scheduleStaticFlush(sessionId: number, s: SessionEntry, delayMs: number): void {
@@ -520,7 +578,10 @@ export class PineWorkerEngine implements ScriptingEngine {
         for (const w of unique) w.terminate();
         this.prepWorker = null;
         this.execWorkers.length = 0;
-        for (const s of this.sessions.values()) this.clearStaticThrottle(s);
+        for (const s of this.sessions.values()) {
+            this.clearStaticThrottle(s);
+            this.clearLiveThrottle(s);
+        }
         this.sessions.clear();
         for (const p of this.prepares.values()) p.reject(new Error('PineWorkerEngine terminated'));
         this.prepares.clear();
@@ -552,6 +613,8 @@ export class PineWorkerEngine implements ScriptingEngine {
                     for (const sid of [...slot.sessions]) {
                         const s = this.sessions.get(sid);
                         if (s) {
+                            this.clearStaticThrottle(s);
+                            this.clearLiveThrottle(s);
                             s.handlers.onError?.(new Error(msg));
                             s.footprints?.stop();
                             this.sessions.delete(sid);
