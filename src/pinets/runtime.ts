@@ -296,6 +296,7 @@ const HOST_PINE_BUDGET_OPTS = {
     maxLoops: 5_000_000,
     maxFunctionCalls: 5_000_000,
     maxBars: 500_000,
+    maxWorkUnits: 500_000_000,
     maxMemoryBytes: 256 * 1024 * 1024,
     maxProviderRawBars: 1_000_000,
     maxProviderCalls: 1_000_000,
