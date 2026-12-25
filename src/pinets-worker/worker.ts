@@ -10,6 +10,7 @@ import {
     type PineLibraryResolver,
     type PineToken,
     type LiveStreamHandle,
+    type PineKline,
 } from '../pinets/runtime';
 import { snapshotFromCtx } from '../pinets/contextSnapshot';
 import { isSeriesRefusal, refusalError, refusalFields, rememberRefusals } from '../pinets/refusals';
@@ -79,7 +80,7 @@ interface Session {
     /** Active run/stream AbortController — aborted immediately on stop/update/restart. */
     abort: AbortController | null;
     /** STATIC only: incrementally maintained klines cache avoiding full-history toKlines per tick. */
-    klines: Array<Record<string, number>> | null;
+    klines: PineKline[] | null;
     /** STATIC only: idle release timer for `lastCtx` (drops 45–140 MB raw contexts once idle). */
     lastCtxTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -103,7 +104,7 @@ function scheduleLastCtxRelease(s: Session): void {
     }, STATIC_LAST_CTX_TTL_MS);
 }
 
-function getOrBuildStaticKlines(s: Session): Array<Record<string, number>> {
+function getOrBuildStaticKlines(s: Session): PineKline[] {
     if (s.klines && s.klines.length === s.bars.length) return s.klines;
     const session = (s.market as { session?: unknown }).session;
     s.klines = toKlines(s.bars, s.market.timeframe, s.market.symbolInfo, Date.now(), session);

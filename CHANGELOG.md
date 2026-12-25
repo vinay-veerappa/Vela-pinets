@@ -10,6 +10,27 @@ All notable changes to Vela-pinets, newest first.
   whose color is `na` or fully transparent no longer draws a dotted price line in
   the theme text color; the line is omitted instead of falling back to a visible color.
 
+## [v0.3.8]
+
+### Added
+
+- **The engines' data helpers are public, in `@luxalgo/vela-pinets/klines`.** A host that
+  runs PineTS on its own data can import `toKlines`, the conversion both engines apply to a
+  chart's bars, session close times included, instead of copying it. `seriesEnd`,
+  `syminfoForSymbol`, `chartTickerOf` and `isChartSeries` come with it, for hosts writing
+  their own PineTS data provider. The entry loads neither `pinets` nor the worker. The
+  engines behave as before.
+
+## [v0.3.7]
+
+### Changed
+
+- **The worker bundle carries PineTS 0.13.2.** Its messages for an unknown time zone or
+  format in `str.format_time()`, and for strategy orders with an invalid `qty`,
+  `qty_percent`, reused id or missing exit condition, are reworded. The same calls are
+  rejected as before. The `pinets` peer range stays `>=0.13.0`, so the in-process engine
+  runs whichever PineTS the host installs; upgrade it to 0.13.2 for the same messages there.
+
 ## [v0.3.6]
 
 ### Changed
